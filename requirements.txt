@@ -1,0 +1,5 @@
+# LifeNotes 运行 / 打包依赖
+# 安装： .venv\Scripts\python.exe -m pip install -r requirements.txt
+PySide6-Essentials==6.12.0
+python-docx==1.2.0
+pyinstaller==6.22.3

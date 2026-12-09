@@ -1,0 +1,31 @@
+# UTF-8
+VSVersionInfo(
+  ffi=FixedFileInfo(
+    filevers=(6, 0, 1, 0),
+    prodvers=(6, 0, 1, 0),
+    mask=0x3f,
+    flags=0x0,
+    OS=0x40004,
+    fileType=0x1,
+    subtype=0x0,
+    date=(0, 0)
+  ),
+  kids=[
+    StringFileInfo([
+      StringTable(
+        '080404B0',
+        [
+          StringStruct('CompanyName', 'LifeNotes'),
+          StringStruct('FileDescription', '生活笔记 LifeNotes —— 本地笔记（图片行页内编辑 / 图片说明 / 两栏界面 / 毛玻璃缩放预览）'),
+          StringStruct('FileVersion', '6.0.1.0'),
+          StringStruct('InternalName', 'LifeNotes'),
+          StringStruct('LegalCopyright', 'Copyright (C) 2026 LifeNotes'),
+          StringStruct('OriginalFilename', 'LifeNotes.exe'),
+          StringStruct('ProductName', '生活笔记 LifeNotes'),
+          StringStruct('ProductVersion', '6.0.1.0')
+        ]
+      )
+    ]),
+    VarFileInfo([VarStruct('Translation', [2052, 1200])])
+  ]
+)

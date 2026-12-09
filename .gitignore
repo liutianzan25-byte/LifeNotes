@@ -1,0 +1,35 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Build output (release assets are attached to GitHub Releases instead)
+build/
+dist/
+*.spec.bak
+
+# Local runtime data / user config (never publish)
+.lifenotes_config/
+.lifenotes_tmp/
+portable.txt
+LifeNotesData/
+
+# Test & diagnostic scratch
+_devtest/
+_tempfail/
+lifenotes_selftest_*/
+*.log
+_analyze_img.py
+_diag_header.py
+
+# Tooling caches
+.ruff_cache/
+.pytest_cache/
+.mypy_cache/
+
+# Editor / OS
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini
