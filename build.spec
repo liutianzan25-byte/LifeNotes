@@ -1,9 +1,9 @@
-# -*- mode: python ; coding: utf-8 -*-
-"""PyInstaller 打包配置：生成单文件 LifeNotes.exe（免 %TEMP% 解压）。"""
+﻿# -*- mode: python ; coding: utf-8 -*-
+"""PyInstaller 鎵撳寘閰嶇疆锛氱敓鎴愬崟鏂囦欢 LifeNotes.exe锛堝厤 %TEMP% 瑙ｅ帇锛夈€?""
 
 APP_NAME = "LifeNotes"
 
-# 这些 Qt 模块本程序用不到，排除后可以显著减小体积
+# 杩欎簺 Qt 妯″潡鏈▼搴忕敤涓嶅埌锛屾帓闄ゅ悗鍙互鏄捐憲鍑忓皬浣撶Н
 EXCLUDES = [
     "tkinter",
     "unittest",
@@ -41,7 +41,7 @@ a = Analysis(
     ["main.py"],
     pathex=["."],
     binaries=[],
-    datas=[("assets/app.ico", "assets")],
+    datas=[("assets/app.ico", "assets"), ("assets/check.png", "assets")],
     hiddenimports=["selftest"],
     hookspath=[],
     hooksconfig={},
@@ -63,11 +63,8 @@ exe = EXE(
     bootloader_ignore_signals=False,
     strip=False,
     upx=False,
-    # 关键：不要解压到 %TEMP%（部分机器/安全策略下不可写，会报
-    # "could not create temporary directory"）。这里只新建 LocalAppData 下的一级目录，
-    # 父目录 %LOCALAPPDATA% 一定存在；不要再套一层 LifeNotes\tmp，PyInstaller 的
-    # bootloader 不会递归创建父目录，会报 "failed to create runtime-tmpdir path"。
-    runtime_tmpdir=r"%LOCALAPPDATA%\LifeNotes_tmp",
+    # 鍏抽敭锛氫笉瑕佽В鍘嬪埌 %TEMP%锛堥儴鍒嗘満鍣?瀹夊叏绛栫暐涓嬩笉鍙啓锛屼細鎶?    # "could not create temporary directory"锛夈€傝繖閲屽彧鏂板缓 LocalAppData 涓嬬殑涓€绾х洰褰曪紝
+    # 鐖剁洰褰?%LOCALAPPDATA% 涓€瀹氬瓨鍦紱涓嶈鍐嶅涓€灞?LifeNotes\tmp锛孭yInstaller 鐨?    # bootloader 涓嶄細閫掑綊鍒涘缓鐖剁洰褰曪紝浼氭姤 "failed to create runtime-tmpdir path"銆?    runtime_tmpdir=r"%LOCALAPPDATA%\LifeNotes_tmp",
     console=False,
     disable_windowed_traceback=False,
     argv_emulation=False,

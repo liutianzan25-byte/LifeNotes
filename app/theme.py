@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+
 from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import (
     QColor,
@@ -51,6 +53,13 @@ def app_font(size: int = 10, bold: bool = False) -> QFont:
 
 def stylesheet() -> str:
     c = COLORS
+    try:
+        from .paths import resource_path
+        check_path = resource_path(os.path.join("assets", "check.png")).replace("\\", "/")
+        check_image = (f'image: url("{check_path}");'
+                       if os.path.exists(check_path) else "")
+    except Exception:  # pragma: no cover - 资源缺失时退化成纯色勾选块
+        check_image = ""
     return f"""
     * {{
         font-family: "{FONT_FAMILY}";
@@ -60,6 +69,69 @@ def stylesheet() -> str:
     QMainWindow, QDialog {{ background: {c['window']}; }}
     QWidget#Header {{ background: {c['panel']}; border-bottom: 1px solid {c['border']}; }}
     QWidget#Sidebar {{ background: {c['sidebar']}; border-right: 1px solid {c['border']}; }}
+    QFrame#NavRail {{ background: {c['sidebar']}; border: none; border-right: 1px solid {c['border']}; }}
+    QToolButton#NavButton {{
+        background: transparent; border: none; border-radius: 10px;
+        color: {c['text_muted']}; padding: 5px 2px 4px 2px; font-size: 8.5pt;
+    }}
+    QToolButton#NavButton:hover {{ background: {c['hover']}; color: {c['text']}; }}
+    QToolButton#NavButton:checked {{ background: {c['accent_soft']}; color: {c['accent_text']}; }}
+    QToolButton#NavButton:disabled {{ color: {c['text_faint']}; }}
+    QWidget#TabStrip {{ background: {c['panel']}; border-bottom: 1px solid {c['border']}; }}
+    QTabBar#OpenTabs {{ background: transparent; border: none; }}
+    QTabBar#OpenTabs::tab {{
+        background: transparent; color: {c['text_muted']}; border: none;
+        padding: 7px 15px; margin: 7px 2px 0px 2px; border-radius: 8px;
+        min-width: 92px;
+    }}
+    QTabBar#OpenTabs::tab:hover {{ background: {c['hover']}; color: {c['text']}; }}
+    QTabBar#OpenTabs::tab:selected {{
+        background: {c['accent_soft']}; color: {c['accent_text']}; font-weight: 600;
+    }}
+    QTabBar#OpenTabs QToolButton {{ border: none; background: transparent; padding: 0px; }}
+    QFrame#LibraryHeader {{ background: {c['panel']}; border-bottom: 1px solid {c['border']}; }}
+    QWidget#LibraryBody {{ background: {c['window']}; }}
+    QFrame#LibraryTree {{ background: {c['panel']}; border: none; border-right: 1px solid {c['border']}; }}
+    QFrame#LibraryTools {{
+        background: #f1f8f2; border: 1px solid #dcecdf; border-radius: 12px;
+    }}
+    QFrame#FolderCard, QFrame#NoteTile {{
+        background: {c['panel']}; border: 1px solid {c['border']}; border-radius: 12px;
+    }}
+    QFrame#FolderCard:hover, QFrame#NoteTile:hover {{
+        border: 1px solid #b9cff7; background: #fbfcff;
+    }}
+    QFrame#FolderCard[dragTarget="true"] {{
+        border: 1px solid {c['accent']}; background: {c['accent_soft']};
+    }}
+    QLabel#SectionTitle {{ font-size: 11pt; font-weight: 600; color: {c['text']}; }}
+    QLabel#SectionHint {{ color: {c['text_faint']}; font-size: 9pt; }}
+    QLabel#CardTitle {{ font-size: 10.5pt; font-weight: 600; }}
+    QLabel#CardMeta {{ color: {c['text_faint']}; font-size: 8.5pt; }}
+    QLabel#CardSnippet {{ color: {c['text_muted']}; font-size: 9pt; }}
+    QLabel#Breadcrumb {{ color: {c['text_muted']}; font-size: 9.5pt; }}
+    QPushButton#BreadcrumbButton {{
+        background: transparent; border: none; padding: 3px 5px;
+        color: {c['text_muted']}; border-radius: 6px;
+    }}
+    QPushButton#BreadcrumbButton:hover {{ background: {c['hover']}; color: {c['text']}; }}
+    QTreeWidget#FolderTree {{
+        background: transparent; border: none; outline: none;
+        show-decoration-selected: 1;
+    }}
+    QTreeWidget#FolderTree::item {{
+        padding: 5px 4px; border-radius: 6px; color: {c['text_muted']};
+    }}
+    QTreeWidget#FolderTree::item:hover {{ background: {c['hover']}; color: {c['text']}; }}
+    QTreeWidget#FolderTree::item:selected {{
+        background: {c['accent_soft']}; color: {c['accent_text']};
+    }}
+    QScrollArea#LibraryScroll {{ background: transparent; border: none; }}
+    QWidget#LibraryContent {{ background: {c['window']}; }}
+    QLabel#Toast {{
+        background: rgba(31, 35, 40, 232); color: white; border-radius: 9px;
+        padding: 8px 16px; font-size: 9.5pt;
+    }}
     QWidget#NoteListPane {{ background: transparent; border: none; }}
     QFrame#NoteFlyoutPanel {{
         background: {c['notelist']};
@@ -191,7 +263,7 @@ def stylesheet() -> str:
         width: 16px; height: 16px; border-radius: 5px;
         border: 1px solid {c['border_strong']}; background: {c['panel']};
     }}
-    QCheckBox::indicator:checked {{ background: {c['accent']}; border: 1px solid {c['accent']}; }}
+    QCheckBox::indicator:checked {{ background: {c['accent']}; border: 1px solid {c['accent']}; {check_image} }}
 
     QMessageBox, QInputDialog {{ background: {c['panel']}; }}
     """
@@ -404,6 +476,75 @@ def icon(name: str, color: str | None = None, size: int = 20, accent: str | None
         # 左右分栏（隐藏 / 显示侧栏）
         p.drawRoundedRect(QRectF(s * 0.12, s * 0.24, s * 0.3, s * 0.52), 2, 2)
         p.drawRoundedRect(QRectF(s * 0.48, s * 0.24, s * 0.4, s * 0.52), 2, 2)
+    elif name == "home":
+        path = QPainterPath(QPointF(s * 0.14, s * 0.48))
+        path.lineTo(QPointF(s * 0.5, s * 0.16))
+        path.lineTo(QPointF(s * 0.86, s * 0.48))
+        p.drawPath(path)
+        p.drawLine(QPointF(s * 0.24, s * 0.42), QPointF(s * 0.24, s * 0.82))
+        p.drawLine(QPointF(s * 0.76, s * 0.42), QPointF(s * 0.76, s * 0.82))
+        p.drawLine(QPointF(s * 0.24, s * 0.82), QPointF(s * 0.76, s * 0.82))
+        p.drawRect(QRectF(s * 0.42, s * 0.62, s * 0.16, s * 0.2))
+    elif name == "export":
+        p.drawRoundedRect(QRectF(s * 0.16, s * 0.56, s * 0.68, s * 0.26), 3, 3)
+        p.drawLine(QPointF(s * 0.5, s * 0.18), QPointF(s * 0.5, s * 0.62))
+        p.drawLine(QPointF(s * 0.32, s * 0.4), QPointF(s * 0.5, s * 0.22))
+        p.drawLine(QPointF(s * 0.68, s * 0.4), QPointF(s * 0.5, s * 0.22))
+        p.drawLine(QPointF(s * 0.16, s * 0.68), QPointF(s * 0.16, s * 0.84))
+        p.drawLine(QPointF(s * 0.16, s * 0.84), QPointF(s * 0.84, s * 0.84))
+        p.drawLine(QPointF(s * 0.84, s * 0.68), QPointF(s * 0.84, s * 0.84))
+    elif name == "keyboard":
+        p.drawRoundedRect(QRectF(s * 0.1, s * 0.24, s * 0.8, s * 0.54), 4, 4)
+        for row, count in enumerate((3, 4, 3)):
+            y = s * (0.36 + row * 0.13)
+            start = s * (0.23 if count == 3 else 0.2)
+            for index in range(count):
+                x = start + index * s * 0.14
+                p.drawRect(QRectF(x, y, s * 0.08, s * 0.06))
+        p.drawLine(QPointF(s * 0.31, s * 0.66), QPointF(s * 0.69, s * 0.66))
+    elif name == "settings":
+        p.drawEllipse(QPointF(s * 0.5, s * 0.5), s * 0.14, s * 0.14)
+        p.drawEllipse(QPointF(s * 0.5, s * 0.5), s * 0.28, s * 0.28)
+        for dx, dy in ((0, -1), (0, 1), (-1, 0), (1, 0)):
+            p.drawLine(QPointF(s * 0.5 + dx * s * 0.28, s * 0.5 + dy * s * 0.28),
+                       QPointF(s * 0.5 + dx * s * 0.41, s * 0.5 + dy * s * 0.41))
+    elif name == "folder-plus":
+        path = QPainterPath(QPointF(s * 0.12, s * 0.3))
+        path.lineTo(QPointF(s * 0.38, s * 0.3))
+        path.lineTo(QPointF(s * 0.46, s * 0.4))
+        path.lineTo(QPointF(s * 0.82, s * 0.4))
+        path.lineTo(QPointF(s * 0.82, s * 0.78))
+        path.lineTo(QPointF(s * 0.12, s * 0.78))
+        path.closeSubpath()
+        p.drawPath(path)
+        p.drawLine(QPointF(s * 0.5, s * 0.5), QPointF(s * 0.5, s * 0.7))
+        p.drawLine(QPointF(s * 0.4, s * 0.6), QPointF(s * 0.6, s * 0.6))
+    elif name == "batch":
+        p.drawRoundedRect(QRectF(s * 0.16, s * 0.26, s * 0.46, s * 0.58), 3, 3)
+        p.drawRoundedRect(QRectF(s * 0.3, s * 0.16, s * 0.54, s * 0.58), 3, 3)
+        p.drawLine(QPointF(s * 0.42, s * 0.36), QPointF(s * 0.72, s * 0.36))
+        p.drawLine(QPointF(s * 0.42, s * 0.5), QPointF(s * 0.72, s * 0.5))
+        p.drawLine(QPointF(s * 0.42, s * 0.64), QPointF(s * 0.62, s * 0.64))
+    elif name == "markdown":
+        p.drawRoundedRect(QRectF(s * 0.18, s * 0.14, s * 0.64, s * 0.72), 3, 3)
+        font = QFont(FONT_FAMILY, int(s * 0.42))
+        font.setBold(True)
+        p.setFont(font)
+        p.setPen(QColor(accent))
+        p.drawText(QRectF(s * 0.18, s * 0.14, s * 0.64, s * 0.72), Qt.AlignCenter, "M")
+    elif name == "chevron-right":
+        p.drawLine(QPointF(s * 0.4, s * 0.26), QPointF(s * 0.64, s * 0.5))
+        p.drawLine(QPointF(s * 0.64, s * 0.5), QPointF(s * 0.4, s * 0.74))
+    elif name == "up-level":
+        p.drawLine(QPointF(s * 0.5, s * 0.82), QPointF(s * 0.5, s * 0.2))
+        p.drawLine(QPointF(s * 0.26, s * 0.42), QPointF(s * 0.5, s * 0.18))
+        p.drawLine(QPointF(s * 0.74, s * 0.42), QPointF(s * 0.5, s * 0.18))
+        p.drawLine(QPointF(s * 0.18, s * 0.84), QPointF(s * 0.82, s * 0.84))
+    elif name == "move":
+        p.drawRoundedRect(QRectF(s * 0.12, s * 0.3, s * 0.36, s * 0.46), 2.5, 2.5)
+        p.drawLine(QPointF(s * 0.5, s * 0.5), QPointF(s * 0.86, s * 0.5))
+        p.drawLine(QPointF(s * 0.72, s * 0.36), QPointF(s * 0.86, s * 0.5))
+        p.drawLine(QPointF(s * 0.72, s * 0.64), QPointF(s * 0.86, s * 0.5))
     elif name == "text-set":
         # 文字集：折叠起来的文字卡片
         p.drawRoundedRect(QRectF(s * 0.14, s * 0.18, s * 0.72, s * 0.64), 3, 3)

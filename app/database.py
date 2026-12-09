@@ -9,14 +9,16 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import sqlite3
 import uuid
 import zipfile
 from datetime import datetime
 from typing import Any, Optional
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 DB_FILENAME = "lifenotes.db"
+ANY_PARENT = object()          # list_folders(parent_id=ANY_PARENT) 表示不筛选父级
 
 IMAGE_URL_PREFIX = "lnimg://"
 ROW_URL_PREFIX = "lnrow://"
@@ -34,7 +36,11 @@ def _like_escape(text: str) -> str:
 
 
 class DuplicateNameError(Exception):
-    """分组重名。"""
+    """同一文件夹下出现重名。"""
+
+
+class FolderMoveError(Exception):
+    """文件夹移动到了自己或自己的子文件夹里。"""
 
 
 class Database:
@@ -60,7 +66,8 @@ class Database:
             );
             CREATE TABLE IF NOT EXISTS groups (
                 id         INTEGER PRIMARY KEY AUTOINCREMENT,
-                name       TEXT NOT NULL UNIQUE,
+                name       TEXT NOT NULL,
+                parent_id  INTEGER REFERENCES groups(id) ON DELETE SET NULL,
                 sort_order INTEGER NOT NULL DEFAULT 0,
                 created_at TEXT NOT NULL
             );
@@ -99,6 +106,7 @@ class Database:
             CREATE INDEX IF NOT EXISTS idx_sets_note     ON text_sets(note_id);
             """
         )
+        self._migrate_folder_hierarchy()
         # v4.0 移除标签：旧库把 tags 列和值一起删掉；SQLite 不支持 DROP COLUMN 时
         # 至少清空数据，代码不再读取这一列。
         columns = [r["name"] for r in self.conn.execute("PRAGMA table_info(notes)").fetchall()]
@@ -112,6 +120,57 @@ class Database:
             (str(SCHEMA_VERSION),),
         )
         self.conn.commit()
+
+    def _migrate_folder_hierarchy(self) -> None:
+        """把 v6 的扁平分组升级成可以无限嵌套的文件夹。
+
+        旧表的 ``name`` 带全局 UNIQUE 约束，兄弟文件夹无法重名之外的场景也会被限制；
+        这里重建 groups 表并保留全部 id，notes.group_id 不需要改动。
+        """
+        columns = [r["name"] for r in self.conn.execute("PRAGMA table_info(groups)").fetchall()]
+        needs_migration = "parent_id" not in columns
+        if needs_migration:
+            # 结构升级前留一份同目录备份；已有同名备份时不覆盖，保证可回退。
+            backup = self.db_path + ".before-v2"
+            if os.path.exists(self.db_path) and not os.path.exists(backup):
+                try:
+                    self.conn.commit()
+                    shutil.copy2(self.db_path, backup)
+                except OSError:
+                    # 备份失败不阻塞升级：数据库本身仍可写，旧版本也已有各自备份。
+                    pass
+            # PRAGMA foreign_keys 只能在事务外切换。关闭后重建表，最后再把外键打开。
+            self.conn.commit()
+            self.conn.execute("PRAGMA foreign_keys = OFF")
+            try:
+                self.conn.executescript(
+                    """
+                    BEGIN;
+                    CREATE TABLE groups_new (
+                        id         INTEGER PRIMARY KEY AUTOINCREMENT,
+                        name       TEXT NOT NULL,
+                        parent_id  INTEGER REFERENCES groups(id) ON DELETE SET NULL,
+                        sort_order INTEGER NOT NULL DEFAULT 0,
+                        created_at TEXT NOT NULL
+                    );
+                    INSERT INTO groups_new(id, name, parent_id, sort_order, created_at)
+                        SELECT id, name, NULL, sort_order, created_at FROM groups;
+                    DROP TABLE groups;
+                    ALTER TABLE groups_new RENAME TO groups;
+                    COMMIT;
+                    """
+                )
+            finally:
+                self.conn.execute("PRAGMA foreign_keys = ON")
+        self.conn.executescript(
+            """
+            CREATE INDEX IF NOT EXISTS idx_groups_parent ON groups(parent_id);
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_groups_parent_name
+                ON groups(COALESCE(parent_id, 0), name COLLATE NOCASE);
+            """
+        )
+        self.conn.commit()
+
 
     def close(self) -> None:
         try:
@@ -155,54 +214,194 @@ class Database:
         )
         self.conn.commit()
 
-    # ------------------------------------------------------------------ 分组
+    # ------------------------------------------------------------------ 文件夹
     def list_groups(self) -> list[dict]:
+        """列出全部文件夹（保留旧名字，供导入导出与兼容代码使用）。"""
         rows = self.conn.execute(
             """
-            SELECT g.id, g.name, g.sort_order, g.created_at,
-                   (SELECT COUNT(*) FROM notes n WHERE n.group_id = g.id) AS note_count
+            SELECT g.id, g.name, g.parent_id, g.sort_order, g.created_at,
+                   (SELECT COUNT(*) FROM notes n WHERE n.group_id = g.id) AS note_count,
+                   (SELECT COUNT(*) FROM groups c WHERE c.parent_id = g.id) AS folder_count
             FROM groups g
-            ORDER BY g.sort_order, g.id
+            ORDER BY COALESCE(g.parent_id, 0), g.sort_order, g.id
             """
         ).fetchall()
         return [dict(r) for r in rows]
+
+    def list_folders(self, parent_id=ANY_PARENT) -> list[dict]:
+        """列出一个目录下的直接子文件夹；parent_id=None 表示根目录。"""
+        sql = """
+            SELECT g.id, g.name, g.parent_id, g.sort_order, g.created_at,
+                   (SELECT COUNT(*) FROM notes n WHERE n.group_id = g.id) AS note_count,
+                   (SELECT COUNT(*) FROM groups c WHERE c.parent_id = g.id) AS folder_count
+            FROM groups g
+        """
+        args: list[Any] = []
+        if parent_id is not ANY_PARENT:
+            if parent_id is None:
+                sql += " WHERE g.parent_id IS NULL"
+            else:
+                sql += " WHERE g.parent_id = ?"
+                args.append(int(parent_id))
+        sql += " ORDER BY g.sort_order, g.id"
+        return [dict(r) for r in self.conn.execute(sql, args).fetchall()]
 
     def get_group(self, group_id: int) -> Optional[dict]:
         row = self.conn.execute("SELECT * FROM groups WHERE id = ?", (group_id,)).fetchone()
         return dict(row) if row else None
 
-    def create_group(self, name: str) -> int:
+    def get_folder(self, folder_id: int) -> Optional[dict]:
+        return self.get_group(folder_id)
+
+    def folder_path(self, folder_id: Optional[int]) -> list[dict]:
+        """从根到当前文件夹的路径（不含根伪目录）。"""
+        if folder_id is None:
+            return []
+        path: list[dict] = []
+        seen: set[int] = set()
+        current = int(folder_id)
+        while current and current not in seen:
+            seen.add(current)
+            row = self.conn.execute(
+                "SELECT id, name, parent_id FROM groups WHERE id = ?", (current,)
+            ).fetchone()
+            if row is None:
+                break
+            path.append(dict(row))
+            current = row["parent_id"]
+        path.reverse()
+        return path
+
+    def folder_path_text(self, folder_id: Optional[int], sep: str = " / ") -> str:
+        return sep.join(item["name"] for item in self.folder_path(folder_id)) or "我的文件"
+
+    def _parent_exists(self, parent_id: Optional[int]) -> bool:
+        if parent_id is None:
+            return True
+        return self.conn.execute("SELECT 1 FROM groups WHERE id = ?", (int(parent_id),)).fetchone() is not None
+
+    def _find_sibling(self, name: str, parent_id: Optional[int],
+                      exclude_id: Optional[int] = None) -> Optional[int]:
+        sql = ("SELECT id FROM groups WHERE name = ? COLLATE NOCASE "
+               "AND COALESCE(parent_id, 0) = COALESCE(?, 0)")
+        args: list[Any] = [name, parent_id]
+        if exclude_id is not None:
+            sql += " AND id <> ?"
+            args.append(int(exclude_id))
+        row = self.conn.execute(sql, args).fetchone()
+        return int(row["id"]) if row else None
+
+    def create_group(self, name: str, parent_id: Optional[int] = None) -> int:
         name = (name or "").strip()
         if not name:
-            raise DuplicateNameError("分组名称不能为空")
-        exists = self.conn.execute("SELECT id FROM groups WHERE name = ?", (name,)).fetchone()
-        if exists:
-            raise DuplicateNameError(f"分组“{name}”已存在")
-        order = self.conn.execute("SELECT COALESCE(MAX(sort_order), 0) + 1 FROM groups").fetchone()[0]
+            raise DuplicateNameError("文件夹名称不能为空")
+        if not self._parent_exists(parent_id):
+            raise DuplicateNameError("上一级文件夹不存在")
+        if self._find_sibling(name, parent_id):
+            raise DuplicateNameError(f"这个位置已经有“{name}”文件夹")
+        if parent_id is None:
+            order = self.conn.execute(
+                "SELECT COALESCE(MAX(sort_order), 0) + 1 FROM groups WHERE parent_id IS NULL"
+            ).fetchone()[0]
+        else:
+            order = self.conn.execute(
+                "SELECT COALESCE(MAX(sort_order), 0) + 1 FROM groups WHERE parent_id = ?",
+                (int(parent_id),),
+            ).fetchone()[0]
         cur = self.conn.execute(
-            "INSERT INTO groups(name, sort_order, created_at) VALUES(?, ?, ?)",
-            (name, order, now_str()),
+            "INSERT INTO groups(name, parent_id, sort_order, created_at) VALUES(?, ?, ?, ?)",
+            (name, parent_id, order, now_str()),
         )
         self.conn.commit()
         return int(cur.lastrowid)
 
+    def create_folder(self, name: str, parent_id: Optional[int] = None) -> int:
+        return self.create_group(name, parent_id)
+
     def rename_group(self, group_id: int, name: str) -> None:
         name = (name or "").strip()
         if not name:
-            raise DuplicateNameError("分组名称不能为空")
-        row = self.conn.execute(
-            "SELECT id FROM groups WHERE name = ? AND id <> ?", (name, group_id)
-        ).fetchone()
-        if row:
-            raise DuplicateNameError(f"分组“{name}”已存在")
+            raise DuplicateNameError("文件夹名称不能为空")
+        group = self.get_group(group_id)
+        if not group:
+            raise DuplicateNameError("文件夹不存在")
+        if self._find_sibling(name, group["parent_id"], exclude_id=group_id):
+            raise DuplicateNameError(f"这个位置已经有“{name}”文件夹")
         self.conn.execute("UPDATE groups SET name = ? WHERE id = ?", (name, group_id))
         self.conn.commit()
 
+    def descendant_folder_ids(self, folder_id: int, include_self: bool = False) -> set[int]:
+        result: set[int] = {int(folder_id)} if include_self else set()
+        frontier = [int(folder_id)]
+        while frontier:
+            current = frontier.pop()
+            rows = self.conn.execute(
+                "SELECT id FROM groups WHERE parent_id = ?", (current,)
+            ).fetchall()
+            for row in rows:
+                child = int(row["id"])
+                if child not in result:
+                    result.add(child)
+                    frontier.append(child)
+        return result
+
+    def can_move_folder(self, folder_id: int, parent_id: Optional[int]) -> bool:
+        if int(folder_id) == (int(parent_id) if parent_id is not None else -1):
+            return False
+        if parent_id is not None and not self._parent_exists(parent_id):
+            return False
+        if parent_id is not None and int(parent_id) in self.descendant_folder_ids(folder_id):
+            return False
+        return True
+
+    def move_folder(self, folder_id: int, parent_id: Optional[int]) -> None:
+        group = self.get_group(folder_id)
+        if not group:
+            raise FolderMoveError("文件夹不存在")
+        if not self.can_move_folder(folder_id, parent_id):
+            raise FolderMoveError("不能把文件夹移动到它自己或它的子文件夹里")
+        if self._find_sibling(group["name"], parent_id, exclude_id=folder_id):
+            raise DuplicateNameError(f"目标位置已经有“{group['name']}”文件夹")
+        if parent_id is None:
+            order = self.conn.execute(
+                "SELECT COALESCE(MAX(sort_order), 0) + 1 FROM groups WHERE parent_id IS NULL"
+            ).fetchone()[0]
+        else:
+            order = self.conn.execute(
+                "SELECT COALESCE(MAX(sort_order), 0) + 1 FROM groups WHERE parent_id = ?",
+                (int(parent_id),),
+            ).fetchone()[0]
+        self.conn.execute(
+            "UPDATE groups SET parent_id = ?, sort_order = ? WHERE id = ?",
+            (parent_id, order, folder_id),
+        )
+        self.conn.commit()
+
     def delete_group(self, group_id: int) -> None:
-        """删除分组；组内文档不会被删除，而是移动到“未分组”。"""
-        self.conn.execute("UPDATE notes SET group_id = NULL WHERE group_id = ?", (group_id,))
+        """删除文件夹：里面的文档和子文件夹移到上一级，绝不删除内容。"""
+        group = self.get_group(group_id)
+        if not group:
+            return
+        parent_id = group.get("parent_id")
+        for child in self.list_folders(group_id):
+            name = child.get("name") or "未命名文件夹"
+            unique = name
+            index = 2
+            while self._find_sibling(unique, parent_id, exclude_id=int(child["id"])):
+                unique = f"{name} ({index})"
+                index += 1
+            self.conn.execute(
+                "UPDATE groups SET parent_id = ?, name = ?, sort_order = ? WHERE id = ?",
+                (parent_id, unique, int(child.get("sort_order") or 0), int(child["id"])),
+            )
+        self.conn.execute("UPDATE notes SET group_id = ? WHERE group_id = ?",
+                          (parent_id, group_id))
         self.conn.execute("DELETE FROM groups WHERE id = ?", (group_id,))
         self.conn.commit()
+
+    def count_folders(self) -> int:
+        return int(self.conn.execute("SELECT COUNT(*) FROM groups").fetchone()[0])
+
 
     # ------------------------------------------------------------------ 文档
     def create_note(self, group_id: Optional[int], title: str = "",
@@ -222,9 +421,12 @@ class Database:
             return None
         note = dict(row)
         note["group_name"] = None
+        note["folder_path"] = "我的文件"
         if note["group_id"] is not None:
-            g = self.conn.execute("SELECT name FROM groups WHERE id = ?", (note["group_id"],)).fetchone()
-            note["group_name"] = g["name"] if g else None
+            path = self.folder_path(int(note["group_id"]))
+            if path:
+                note["group_name"] = path[-1]["name"]
+                note["folder_path"] = " / ".join(item["name"] for item in path)
         return note
 
     def update_note(self, note_id: int, title: str, html: str, text: str) -> None:
@@ -242,24 +444,68 @@ class Database:
         self.conn.commit()
 
     def move_note(self, note_id: int, group_id: Optional[int]) -> None:
+        if group_id is not None and not self._parent_exists(group_id):
+            raise FolderMoveError("目标文件夹不存在")
         self.conn.execute(
             "UPDATE notes SET group_id = ?, updated_at = ? WHERE id = ?",
             (group_id, now_str(), note_id),
         )
         self.conn.commit()
 
-    def list_notes(self, group_id: Optional[int] = None, ungrouped: bool = False) -> list[dict]:
+    def list_notes(self, group_id: Optional[int] = None, ungrouped: bool = False,
+                   root_only: bool = False) -> list[dict]:
         sql = """SELECT id, group_id, title, created_at, updated_at,
+                        SUBSTR(content_text, 1, 300) AS snippet,
                         LENGTH(content_text) AS text_len
                  FROM notes"""
         args: list[Any] = []
-        if ungrouped:
+        if root_only:
+            sql += " WHERE group_id IS NULL"
+        elif ungrouped:
             sql += " WHERE group_id IS NULL"
         elif group_id is not None:
             sql += " WHERE group_id = ?"
             args.append(group_id)
         sql += " ORDER BY updated_at DESC, id DESC"
         return [dict(r) for r in self.conn.execute(sql, args).fetchall()]
+
+    def list_notes_in_tree(self, folder_id: Optional[int]) -> list[dict]:
+        """文件夹（含所有子文件夹）里的文档；folder_id=None 返回全部文档。"""
+        if folder_id is None:
+            return self.list_notes()
+        ids = self.descendant_folder_ids(folder_id, include_self=True)
+        if not ids:
+            return []
+        placeholders = ",".join("?" for _ in ids)
+        sql = f"""SELECT id, group_id, title, created_at, updated_at,
+                         SUBSTR(content_text, 1, 300) AS snippet,
+                         LENGTH(content_text) AS text_len
+                  FROM notes WHERE group_id IN ({placeholders})
+                  ORDER BY updated_at DESC, id DESC"""
+        args = [int(i) for i in ids]
+        return [dict(r) for r in self.conn.execute(sql, args).fetchall()]
+
+    def folder_note_count(self, folder_id: Optional[int], recursive: bool = False) -> int:
+        if folder_id is None:
+            return self.count_notes() if recursive else self.count_ungrouped()
+        if not recursive:
+            return int(self.conn.execute(
+                "SELECT COUNT(*) FROM notes WHERE group_id = ?", (int(folder_id),)
+            ).fetchone()[0])
+        ids = self.descendant_folder_ids(folder_id, include_self=True)
+        if not ids:
+            return 0
+        placeholders = ",".join("?" for _ in ids)
+        return int(self.conn.execute(
+            f"SELECT COUNT(*) FROM notes WHERE group_id IN ({placeholders})",
+            [int(i) for i in ids],
+        ).fetchone()[0])
+
+    def note_folder_text(self, note: dict) -> str:
+        group_id = note.get("group_id")
+        if group_id is None:
+            return "我的文件"
+        return self.folder_path_text(int(group_id))
 
     def count_ungrouped(self) -> int:
         return int(self.conn.execute("SELECT COUNT(*) FROM notes WHERE group_id IS NULL").fetchone()[0])
@@ -268,8 +514,9 @@ class Database:
         return int(self.conn.execute("SELECT COUNT(*) FROM notes").fetchone()[0])
 
     # ------------------------------------------------------------------ 搜索
-    def search(self, query: str) -> list[dict]:
-        """全局搜索：标题、正文、文字集内容。"""
+    def search(self, query: str, folder_id: Optional[int] = None,
+               recursive: bool = True) -> list[dict]:
+        """全局搜索：标题、正文、文字集内容；可限定某个文件夹范围。"""
         q = (query or "").strip()
         if not q:
             return []
@@ -277,15 +524,25 @@ class Database:
         like = f"%{esc}%"
         sql = """SELECT id, group_id, title, content_text, updated_at
                   FROM notes
-                 WHERE title LIKE ? ESCAPE '\\' OR content_text LIKE ? ESCAPE '\\'
-                    OR EXISTS(SELECT 1 FROM text_sets s WHERE s.note_id = notes.id
-                              AND s.html LIKE ? ESCAPE '\\')
-                 ORDER BY updated_at DESC, id DESC"""
+                 WHERE (title LIKE ? ESCAPE '\\' OR content_text LIKE ? ESCAPE '\\'
+                        OR EXISTS(SELECT 1 FROM text_sets s WHERE s.note_id = notes.id
+                                  AND s.html LIKE ? ESCAPE '\\'))"""
+        args: list[Any] = [like, like, like]
+        if folder_id is not None:
+            ids = self.descendant_folder_ids(folder_id, include_self=True) if recursive \
+                else {int(folder_id)}
+            if not ids:
+                return []
+            placeholders = ",".join("?" for _ in ids)
+            sql += f" AND group_id IN ({placeholders})"
+            args.extend(int(i) for i in ids)
+        sql += " ORDER BY updated_at DESC, id DESC"
         results = []
-        for row in self.conn.execute(sql, (like, like, like)).fetchall():
+        for row in self.conn.execute(sql, args).fetchall():
             d = dict(row)
             d["snippet"] = make_snippet(d.get("content_text") or "", q)
             d["title_hit"] = q.lower() in (d["title"] or "").lower()
+            d["folder_path"] = self.note_folder_text(d)
             results.append(d)
         results.sort(key=lambda d: (not d["title_hit"],))
         return results
@@ -454,6 +711,7 @@ class Database:
         return {
             "notes": self.count_notes(),
             "groups": len(self.list_groups()),
+            "folders": self.count_folders(),
             "images": self.image_count(),
             "rows": self.row_count(),
             "sets": self.text_set_count(),
@@ -515,6 +773,7 @@ class Database:
             raise ValueError("文件格式不正确：缺少 notes 字段")
         created_notes = 0
         created_groups = 0
+        old_to_new: dict[Any, Optional[int]] = {}
         with self.conn:
             if mode == "replace":
                 self.conn.execute("DELETE FROM notes")
@@ -522,24 +781,69 @@ class Database:
                 self.conn.execute("DELETE FROM images")
                 self.conn.execute("DELETE FROM image_rows")
                 self.conn.execute("DELETE FROM text_sets")
-                group_map: dict[Any, Optional[int]] = {}
-            else:
-                group_map = {}
-                for g in self.list_groups():
-                    group_map[g["name"]] = g["id"]
 
-            for g in payload.get("groups", []):
-                name = (g.get("name") or "").strip()
-                if not name:
-                    continue
-                if name in group_map and group_map[name]:
-                    continue
-                try:
-                    group_map[name] = self.create_group(name)
-                    created_groups += 1
-                except DuplicateNameError:
-                    row = self.conn.execute("SELECT id FROM groups WHERE name = ?", (name,)).fetchone()
-                    group_map[name] = row["id"] if row else None
+            # 文件夹按父子顺序落库。旧版 JSON 没有 parent_id，会全部落在根目录。
+            payload_groups = [dict(g) for g in payload.get("groups", []) if isinstance(g, dict)]
+            old_ids = {g.get("id") for g in payload_groups if g.get("id") is not None}
+            pending = [g for g in payload_groups if (g.get("name") or "").strip()]
+            while pending:
+                progressed = False
+                remaining = []
+                for g in pending:
+                    old_parent = g.get("parent_id")
+                    if old_parent is not None and old_parent in old_ids \
+                            and old_parent not in old_to_new:
+                        remaining.append(g)
+                        continue
+                    parent_new = old_to_new.get(old_parent) if old_parent is not None else None
+                    if parent_new is None:
+                        parent_new = None
+                    name = (g.get("name") or "").strip()
+                    existing = self._find_sibling(name, parent_new)
+                    if existing is not None:
+                        new_id = existing
+                    else:
+                        if parent_new is None:
+                            order = self.conn.execute(
+                                "SELECT COALESCE(MAX(sort_order), 0) + 1 FROM groups "
+                                "WHERE parent_id IS NULL"
+                            ).fetchone()[0]
+                        else:
+                            order = self.conn.execute(
+                                "SELECT COALESCE(MAX(sort_order), 0) + 1 FROM groups "
+                                "WHERE parent_id = ?", (parent_new,)
+                            ).fetchone()[0]
+                        cur = self.conn.execute(
+                            "INSERT INTO groups(name, parent_id, sort_order, created_at) "
+                            "VALUES(?, ?, ?, ?)",
+                            (name, parent_new, int(g.get("sort_order") or order),
+                             g.get("created_at") or now_str()),
+                        )
+                        new_id = int(cur.lastrowid)
+                        created_groups += 1
+                    old_to_new[g.get("id")] = new_id
+                    progressed = True
+                if not progressed:
+                    # 数据里有环 / 父级缺失：剩余文件夹全部放到根目录，确保能导入。
+                    for g in remaining:
+                        name = (g.get("name") or "").strip()
+                        existing = self._find_sibling(name, None)
+                        if existing is None:
+                            order = self.conn.execute(
+                                "SELECT COALESCE(MAX(sort_order), 0) + 1 FROM groups "
+                                "WHERE parent_id IS NULL"
+                            ).fetchone()[0]
+                            cur = self.conn.execute(
+                                "INSERT INTO groups(name, parent_id, sort_order, created_at) "
+                                "VALUES(?, NULL, ?, ?)",
+                                (name, int(g.get("sort_order") or order),
+                                 g.get("created_at") or now_str()),
+                            )
+                            existing = int(cur.lastrowid)
+                            created_groups += 1
+                        old_to_new[g.get("id")] = existing
+                    break
+                pending = remaining
 
             for img_id, img in (payload.get("images") or {}).items():
                 data = base64.b64decode(img.get("data_base64", ""))
@@ -568,14 +872,13 @@ class Database:
             for note in payload.get("notes", []):
                 raw_gid = note.get("group_id")
                 gname = note.get("group_name")
-                if mode == "replace":
-                    gid = group_map.get(gname) if gname else (group_map.get(raw_gid) if raw_gid else None)
-                else:
-                    gid = group_map.get(gname) if gname else None
-                    if gid is None and raw_gid:
-                        row = self.conn.execute("SELECT name FROM groups WHERE id = ?", (raw_gid,)).fetchone()
-                        if row:
-                            gid = group_map.get(row["name"])
+                gid = old_to_new.get(raw_gid) if raw_gid is not None else None
+                if gid is None and gname:
+                    row = self.conn.execute(
+                        "SELECT id FROM groups WHERE name = ? COLLATE NOCASE ORDER BY id LIMIT 1",
+                        (gname,),
+                    ).fetchone()
+                    gid = int(row["id"]) if row else None
                 title = note.get("title") or "未命名文档"
                 if mode == "merge":
                     exists = self.conn.execute(
@@ -592,7 +895,8 @@ class Database:
                      note.get("created_at") or now_str(), note.get("updated_at") or now_str()),
                 )
                 created_notes += 1
-        return {"notes": created_notes, "groups": created_groups, "mode": mode}
+        return {"notes": created_notes, "groups": created_groups,
+                "folders": created_groups, "mode": mode}
 
     def backup_zip(self, zip_path: str) -> str:
         """把数据库和一份 JSON 快照一起打包，便于备份/迁移。"""

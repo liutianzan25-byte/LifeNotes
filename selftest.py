@@ -17,6 +17,7 @@ import json
 import os
 import re
 import shutil
+import sqlite3
 import sys
 import tempfile
 import traceback
@@ -52,6 +53,7 @@ from PySide6.QtWidgets import (  # noqa: E402
     QDialog,
     QLabel,
     QPushButton,
+    QTabBar,
     QTextEdit,
 )
 
@@ -63,6 +65,13 @@ from app.editor import (  # noqa: E402
     DEFAULT_PAGE_WIDTH,
 )
 from app.export_docx import export_note_to_docx  # noqa: E402
+from app.export_markdown import export_note_to_markdown  # noqa: E402
+from app.dialogs import (  # noqa: E402
+    BatchExportDialog,
+    FolderPickerDialog,
+    SettingsDialog,
+    ShortcutsDialog,
+)
 from app.image_row import (  # noqa: E402
     CAPTION_SIZE,
     ImageRowCanvas,
@@ -116,6 +125,8 @@ def run_selftest(data_dir: str | None = None) -> int:
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         data_dir = os.path.join(os.path.abspath(data_dir), f"run_{stamp}")
     os.makedirs(data_dir, exist_ok=True)
+    # 自检不能读写用户真实的 AppData 设置（否则会恢复真实窗口位置 / 标签）。
+    os.environ["LIFENOTES_CONFIG_DIR"] = os.path.join(data_dir, "_selftest_config")
     log(f"[selftest] 数据目录：{data_dir}")
 
     import main as app_main
@@ -154,6 +165,92 @@ def run_selftest(data_dir: str | None = None) -> int:
         result = db3.import_data(json.load(open(json_path, encoding="utf-8")), "merge")
         check("导入 JSON", result["notes"] >= 1 and db3.image_count() == 1, str(result))
         db3.close()
+
+        # 层级文件夹：不同父级可重名，同一父级不可重名
+        parent_folder = db.create_group("层级父")
+        child_folder = db.create_group("层级子", parent_folder)
+        other_parent = db.create_group("另一个父级")
+        same_name_elsewhere = db.create_group("层级子", other_parent)
+        check("文件夹：允许在不同父级使用同名",
+              same_name_elsewhere != child_folder
+              and db.get_folder(same_name_elsewhere)["parent_id"] == other_parent)
+        try:
+            db.create_group("层级子", parent_folder)
+            sibling_duplicate = False
+        except DuplicateNameError:
+            sibling_duplicate = True
+        check("文件夹：同一父级重名被拒绝", sibling_duplicate)
+        check("文件夹：路径可读",
+              db.folder_path_text(child_folder) == "层级父 / 层级子")
+        nested_note = db.create_note(child_folder, title="嵌套文档")
+        check("文件夹：递归列出文档",
+              any(n["id"] == nested_note for n in db.list_notes_in_tree(parent_folder)))
+        check("文件夹：禁止移动到自己的子级",
+              not db.can_move_folder(parent_folder, child_folder))
+        move_parent = db.create_group("移动目标")
+        db.move_folder(child_folder, move_parent)
+        check("文件夹：可移动到另一个文件夹",
+              db.get_folder(child_folder)["parent_id"] == move_parent)
+        db.move_folder(child_folder, parent_folder)
+        # 旧版扁平分组表自动迁移为可嵌套文件夹
+        old_db_path = os.path.join(data_dir, "old_schema.db")
+        old_conn = sqlite3.connect(old_db_path)
+        old_conn.executescript(
+            """
+            CREATE TABLE groups (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL UNIQUE,
+                sort_order INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL
+            );
+            CREATE TABLE notes (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                group_id INTEGER REFERENCES groups(id) ON DELETE SET NULL,
+                title TEXT NOT NULL DEFAULT '',
+                content_html TEXT NOT NULL DEFAULT '',
+                content_text TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            INSERT INTO groups(id, name, sort_order, created_at)
+                VALUES(7, '旧分组', 1, '2025-01-01 00:00:00');
+            INSERT INTO notes(group_id, title, content_html, content_text,
+                              created_at, updated_at)
+                VALUES(7, '旧文档', '<p>旧</p>', '旧',
+                       '2025-01-01 00:00:00', '2025-01-01 00:00:00');
+            """
+        )
+        old_conn.commit()
+        old_conn.close()
+        migrated = Database(old_db_path)
+        migrated_columns = [row["name"] for row in
+                            migrated.conn.execute("PRAGMA table_info(groups)").fetchall()]
+        migrated_note = migrated.get_note(1)
+        check("旧库迁移：groups 增加 parent_id",
+              "parent_id" in migrated_columns and migrated.get_group(7) is not None,
+              str(migrated_columns))
+        check("旧库迁移：文档归属保留",
+              migrated_note is not None and migrated_note["group_id"] == 7)
+        check("旧库迁移：外键完整",
+              not migrated.conn.execute("PRAGMA foreign_key_check").fetchall())
+        check("旧库迁移：升级前自动备份",
+              os.path.exists(old_db_path + ".before-v2"))
+        migrated.close()
+
+        # 嵌套文件夹随 JSON 导出 / 导入
+        nested_payload = db.export_data()
+        db_nested = Database(os.path.join(data_dir, "nested_import.db"))
+        nested_result = db_nested.import_data(nested_payload, "replace")
+        imported_parent = next(g for g in db_nested.list_folders(None)
+                               if g["name"] == "层级父")
+        imported_child = next(g for g in db_nested.list_folders(imported_parent["id"])
+                              if g["name"] == "层级子")
+        imported_notes = db_nested.list_notes(imported_child["id"])
+        check("文件夹：JSON 导入保留层级",
+              nested_result["notes"] >= 1
+              and any(n["title"] == "嵌套文档" for n in imported_notes),
+              str(nested_result))
+        db_nested.close()
         db.close()
 
         # ---------------------------------------------------------- 2. 界面
@@ -162,16 +259,36 @@ def run_selftest(data_dir: str | None = None) -> int:
         window.show()
         app.processEvents()
         check("主窗口创建（含欢迎文档）", window.db.count_notes() >= 1)
+        check("默认阅读字号：100% / 820 px / 11pt 基准",
+              abs(window.editor.zoom() - 1.0) < 1e-6
+              and window.editor.page_width() == DEFAULT_PAGE_WIDTH
+              and abs(window.editor._base_point_size - 11.0) < 0.01,
+              f"zoom={window.editor.zoom():.3f} page={window.editor.page_width()} "
+              f"base={window.editor._base_point_size:.2f}")
+        window.settings.setValue("text_layout_revision", 0)
+        window.settings.setValue("page_width", 1140)
+        window.settings.setValue("zoom", 0.847)
+        window.settings.setValue("fit_width", False)
+        window._restore_view_settings()
+        check("旧版整页缩小设置迁移为 100% / 820 px",
+              abs(window.editor.zoom() - 1.0) < 1e-6
+              and window.editor.page_width() == DEFAULT_PAGE_WIDTH
+              and int(window.settings.value("text_layout_revision")) == 1,
+              f"zoom={window.editor.zoom():.3f} page={window.editor.page_width()}")
         check("所有原深灰背景改为 #f4f6f8",
               COLORS["window"].lower() == "#f4f6f8"
               and COLORS["hover"].lower() == "#f4f6f8")
         check("全局样式表不再包含 #eef1f6", "#eef1f6" not in stylesheet().lower())
-        check("界面：默认两栏（分组栏 + 编辑区），文档列表按需浮出",
-              window.sidebar.isVisible() and not window.note_flyout.isVisible())
-        check("快捷键：粗体 / 下划线 / 查找不再绑定键盘",
+        check("界面：默认显示“我的文件” + 多文档标签栏",
+              window.file_btn is not None
+              and window.tabs.count() >= 2
+              and window.tabs.tabText(0) == "我的文件"
+              and window.rail.width() == 64,
+              f"tabs={window.tabs.count()} rail={window.rail.width()}")
+        check("快捷键：粗体 / 下划线不再绑定 Control，Ctrl+F 是文档内搜索",
               window.act_bold.shortcut().isEmpty()
               and window.act_underline.shortcut().isEmpty()
-              and window.act_find.shortcut().isEmpty(),
+              and window.act_find.shortcut().toString() == "Ctrl+F",
               f"{window.act_bold.shortcut().toString()}|"
               f"{window.act_underline.shortcut().toString()}|"
               f"{window.act_find.shortcut().toString()}")
@@ -188,8 +305,7 @@ def run_selftest(data_dir: str | None = None) -> int:
               and not hasattr(window, "search_mode"))
         check("黑色悬浮提示已禁用",
               window._no_tooltip_filter is not None
-              and (window.sidebar.list.count() == 0
-                   or window.sidebar.list.item(0).toolTip() == ""))
+              and window.library.tree.toolTip() == "")
         check("工具栏：放大 / 缩小按钮已移除",
               window.act_zoom_in not in window.toolbar.actions()
               and window.act_zoom_out not in window.toolbar.actions())
@@ -205,7 +321,6 @@ def run_selftest(data_dir: str | None = None) -> int:
         check("缩放换算：1.0 时内容不变", scale_html(sample, 1.0) == sample)
 
         # 固定页宽 + 整体缩放（先复位：关掉「适应窗口」、显示分组栏，测严格固定页宽）
-        window.set_sidebar_visible(True)
         window.set_fit_width(False)
         window.editor.set_zoom(1.0)
         window.editor.set_page_width(DEFAULT_PAGE_WIDTH)
@@ -240,12 +355,16 @@ def run_selftest(data_dir: str | None = None) -> int:
               not window.editor.horizontalScrollBar().isVisible())
         check("适应窗口：页宽被收缩到设定值以内",
               window.editor.layout_page_width() <= window.editor.page_width() + 0.5)
+        zoom_before_resize = window.editor.zoom()
         window.resize(1400, 860)
         for _ in range(4):
             app.processEvents()
         check("窗口变宽后页宽恢复设定值",
               window.editor.layout_page_width() >= window.editor.page_width() - 1.5,
               f"layout={window.editor.layout_page_width():.0f} page={window.editor.page_width()}")
+        check("拖动窗口不再改变正文字号",
+              abs(window.editor.zoom() - zoom_before_resize) < 1e-6,
+              f"{zoom_before_resize:.3f} -> {window.editor.zoom():.3f}")
         # 后面的断言按严格固定页宽（显示像素 = 规范像素）来验证，先关掉适应窗口
         window.set_fit_width(False)
         window.resize(1400, 860)
@@ -257,7 +376,7 @@ def run_selftest(data_dir: str | None = None) -> int:
             app.processEvents()
 
         group_id = window.db.create_group("生活经验")
-        window.reload_groups()
+        window.library.refresh()
         check("界面新建分组", any(g["name"] == "生活经验" for g in window.db.list_groups()))
 
         window.new_note(group_id)
@@ -1058,111 +1177,154 @@ def run_selftest(data_dir: str | None = None) -> int:
               and "font-size:16.5pt" not in saved_html.replace(" ", ""),
               f"zoom={window.editor.zoom():.3f}")
 
-        # ---------------------------------------------------------- 5. 搜索
+        # ---------------------------------------------------------- 5. 搜索与“我的文件”
         check("全局搜索：标题", len(window.db.search("生活经验测试")) >= 1)
         check("全局搜索：正文", len(window.db.search("ABC")) >= 1)
 
-        window.search_edit.setText("ABC")
-        window.run_search()
-        check("界面：全局搜索结果", window.note_pane.list.count() >= 1,
-              str(window.note_pane.list.count()))
-        check("界面：搜索时文档列表自动浮出", window.note_flyout.isVisible())
-        check("界面：结果列表标题", "搜索" in window.note_pane.title_label.text(),
-              window.note_pane.title_label.text())
-
-        window.search_edit.setText("完全不存在的内容xyz")
-        window.run_search()
-        check("界面：无结果时的提示",
-              window.note_pane.list.count() == 0 and window.note_pane.empty_label.isVisible())
-
-        window.clear_search()
-        window.hide_note_list()
-        check("界面：文档列表默认收起（两栏布局）", not window.note_flyout.isVisible())
-        check("界面：分组栏就位", window.sidebar.list.count() >= 2,
-              f"groups={window.sidebar.list.count()}")
-        window.reload_groups()
-        window.sidebar.select_key(group_id)
-        app.processEvents()
-        pane_width_before = window.editor_pane.width()
-        window._on_group_clicked(group_id)
+        window.show_home()
         for _ in range(3):
             app.processEvents()
-        check("界面：点分组弹出该分组的文档列表",
-              window.note_flyout.isVisible()
-              and window.current_group_key == group_id
-              and window.note_pane.list.count() >= 1,
-              f"key={window.current_group_key} notes={window.note_pane.list.count()}")
-        flyout_right = (window.note_flyout.x() + window.note_flyout.SHADOW
-                        + window.note_flyout.panel.width())
-        page_left = window.page_card.mapTo(window._central, QPoint(0, 0)).x()
-        check("浮层：从最左侧浮出，盖住分组栏但不挡正文",
-              window.note_flyout.x() <= 4 and flyout_right <= page_left + 1,
-              f"flyout={window.note_flyout.geometry()} page_left={page_left}")
-        check("浮层：不占布局宽度（编辑区宽度不变）",
-              window.editor_pane.width() == pane_width_before,
-              f"{pane_width_before} -> {window.editor_pane.width()}")
-        check("界面：状态栏显示缩放与页宽",
-              "缩放" in window.status_zoom.text() and "页宽" in window.status_zoom.text(),
-              window.status_zoom.text())
-        check("界面：分组栏固定 210px（拖动窗口不缩窄）",
-              window.sidebar.minimumWidth() == 210
-              and window.sidebar.maximumWidth() == 210
-              and window.sidebar.width() == 210,
-              f"{window.sidebar.minimumWidth()}/{window.sidebar.maximumWidth()}/"
-              f"{window.sidebar.width()}")
-        window.resize(920, 860)
-        for _ in range(4):
-            app.processEvents()
-        check("界面：最小宽度下顶部按钮全部可见（约 920px）",
-              window.minimumWidth() >= 900
-              and window.width() <= 930
-              and window.export_btn.isVisible()
-              and window.new_note_btn.isVisible(),
-              f"min={window.minimumWidth()} actual={window.width()} "
-              f"export={window.export_btn.isVisible()}")
-        window.resize(1400, 860)
-        for _ in range(4):
-            app.processEvents()
+        check("界面：固定“我的文件”标签 + 文档标签",
+              window.tabs.currentIndex() == 0
+              and window.tabs.tabText(0) == "我的文件"
+              and window.tabs.tabButton(0, QTabBar.RightSide) is None
+              and window.tabs.count() >= 2,
+              f"tabs={window.tabs.count()} index={window.tabs.currentIndex()}")
+        check("界面：左侧五个功能块",
+              all(btn.isVisible() for btn in (
+                  window.file_btn, window.search_btn, window.export_btn,
+                  window.shortcuts_btn, window.settings_btn))
+              and window.rail.width() == 64)
+        check("界面：我的文件总览显示",
+              window.stack.currentWidget() is window.library
+              and window.library.mode == "overview"
+              and window.library.search_edit is not None)
+        check("界面：我的文件顶部没有多余标题栏",
+              not window.library.header.isVisible())
 
-        # 浮层里点文档即可打开；浏览器列表保持打开，点外面 / Esc 才收起
-        first_item = window.note_pane.list.item(0)
-        if first_item is not None:
-            first_note_id = int(first_item.data(Qt.UserRole))
-            window.note_pane._on_item_clicked(first_item)
+        window.library.search_edit.setText("ABC")
+        window.library._search_timer.stop()
+        window.library._run_search()
+        for _ in range(3):
             app.processEvents()
-            check("浮层：点文档即可打开",
-                  window.current_note_id == first_note_id and
-                  window.db.get_note(first_note_id) is not None)
-            check("浮层：连续浏览文档时保持打开", window.note_flyout.isVisible())
-        QApplication.sendEvent(
-            window, QKeyEvent(QEvent.KeyPress, Qt.Key_Escape, Qt.NoModifier))
-        app.processEvents()
-        check("浮层：Esc 收起", not window.note_flyout.isVisible())
+        result_count = window.library.search_host.layout().count() if (
+            window.library.search_host.layout() is not None) else 0
+        check("界面：全局搜索结果卡片", result_count >= 1, str(result_count))
+        check("界面：搜索时隐藏大文件夹 / 最近文档",
+              window.library._searching
+              and not window.library.folder_host.isVisible()
+              and window.library.search_host.isVisible())
 
-        # 分组栏可隐藏 / 恢复（专注模式）：只关分组栏，正文宽度（排版）不能变
-        window._on_group_clicked(group_id)
+        window.library.search_edit.setText("完全不存在的内容xyz")
+        window.library._search_timer.stop()
+        window.library._run_search()
+        for _ in range(3):
+            app.processEvents()
+        empty_hint = window.library.search_host.layout().itemAt(0).widget() if (
+            window.library.search_host.layout() is not None
+            and window.library.search_host.layout().count()) else None
+        check("界面：搜索无结果提示",
+              empty_hint is not None and hasattr(empty_hint, "text")
+              and "没有找到" in empty_hint.text())
+        window.library.search_edit.clear()
+        window.library._run_search()
+
+        # 层级文件夹：大文件夹 -> 子文件夹 -> 文档
+        big_folder = window.db.create_group("大文件夹A", None)
+        sub_folder = window.db.create_group("子文件夹", big_folder)
+        deep_note = window.db.create_note(sub_folder, title="深层文档",
+                                          html="<p>深层内容</p>", text="深层内容")
+        window.library.show_folder(None)
         for _ in range(2):
             app.processEvents()
-        wrap_before_focus = window.editor.lineWrapColumnOrWidth()
-        window.set_sidebar_visible(False)
-        for _ in range(4):
+        check("文件夹：根目录直接回到总览，没有空标题栏",
+              window.library.mode == "overview"
+              and not window.library.header.isVisible())
+        window.library.show_folder(big_folder, show_tree=True)
+        for _ in range(3):
             app.processEvents()
-        check("界面：分组栏可隐藏（专注模式）",
-              not window.sidebar.isVisible() and window.act_focus_mode.isChecked()
-              and window.minimumWidth() <= 760
-              and not window.title_label.isVisible(),
-              f"min={window.minimumWidth()} title={window.title_label.isVisible()}")
-        check("专注模式：文档列表自动收起", not window.note_flyout.isVisible())
-        check("专注模式：正文宽度保持不变（不撑大排版）",
-              window.editor.lineWrapColumnOrWidth() == wrap_before_focus,
-              f"before={wrap_before_focus} now={window.editor.lineWrapColumnOrWidth()}")
-        window.set_sidebar_visible(True)
-        for _ in range(4):
+        check("文件夹：树形浏览与面包屑",
+              window.library.mode == "folder"
+              and window.library.tree_frame.isVisible()
+              and window.library.header.isVisible()
+              and not hasattr(window.library, "title_label")
+              and not hasattr(window.library, "summary_label")
+              and window.library.folder_id == big_folder
+              and window.library.subfolder_host.layout().count() >= 1)
+        window.library.show_folder(sub_folder, show_tree=True)
+        for _ in range(3):
             app.processEvents()
-        check("界面：分组栏可恢复显示",
-              window.sidebar.isVisible() and not window.act_focus_mode.isChecked()
-              and window.title_label.isVisible()
-              and window.editor.lineWrapColumnOrWidth() == wrap_before_focus)
+        tile = None
+        layout = window.library.folder_docs_host.layout()
+        if layout is not None and layout.count():
+            tile = layout.itemAt(0).widget()
+        if tile is not None:
+            tile.clicked()
+            for _ in range(3):
+                app.processEvents()
+        check("文件夹：点击文档卡片打开标签",
+              window.current_note_id == deep_note
+              and window._find_tab(deep_note) >= 0)
+        window.close_note_tab(deep_note)
+        for _ in range(2):
+            app.processEvents()
+        check("标签：关闭后文档标签移除",
+              window._find_tab(deep_note) < 0 and window.current_note_id != deep_note)
+
+        # 侧栏“文件”进入当前文档所属文件夹
+        window.open_note(target_id, force=True)
+        for _ in range(2):
+            app.processEvents()
+        current_group = window.db.get_note(target_id)["group_id"]
+        window.show_current_files()
+        for _ in range(3):
+            app.processEvents()
+        check("侧栏文件：进入当前文档所在文件夹",
+              window.stack.currentWidget() is window.library
+              and window.tabs.currentIndex() == 0
+              and window.library.folder_id == current_group,
+              f"folder={window.library.folder_id} expected={current_group}")
+        check("侧栏文件：目录树显示",
+              window.library.tree_frame.isVisible()
+              and window.library.tree.topLevelItemCount() >= 1)
+
+        # 文档内搜索（从左侧“搜索”入口）
+        window.open_note(target_id, force=True)
+        window.find_current_document()
+        for _ in range(2):
+            app.processEvents()
+        check("侧栏搜索：打开当前文档的查找条", window.find_bar.isVisible())
+        window.find_bar.hide()
+
+        # 文件夹移动：不能移动到自己的子文件夹；移动到根目录
+        check("文件夹：禁止移动到自己的子文件夹",
+              not window.db.can_move_folder(big_folder, sub_folder))
+        window.move_folder(sub_folder, None)
+        check("文件夹：移动到根目录",
+              window.db.get_folder(sub_folder)["parent_id"] is None)
+        window.move_folder(sub_folder, big_folder)
+
+        # 删除文件夹只上移内容，不删除文档
+        temp_parent = window.db.create_group("临时父级", None)
+        temp_child = window.db.create_group("临时子级", temp_parent)
+        temp_note = window.db.create_note(temp_child, title="不应被删除")
+        window.db.delete_group(temp_child)
+        moved = window.db.get_note(temp_note)
+        check("文件夹：删除后文档上移到上一级",
+              moved is not None and moved["group_id"] == temp_parent)
+        window.db.delete_group(temp_parent)
+
+        window.resize(900, 820)
+        for _ in range(3):
+            app.processEvents()
+        check("界面：窗口变窄仍保留五个功能块",
+              window.minimumWidth() <= 960
+              and all(btn.isVisible() for btn in (
+                  window.file_btn, window.search_btn, window.export_btn,
+                  window.shortcuts_btn, window.settings_btn)))
+        window.resize(1400, 860)
+        for _ in range(3):
+            app.processEvents()
 
         # ---------------------------------------------------------- 6. 重新载入
         window.open_note(target_id)
@@ -1238,6 +1400,52 @@ def run_selftest(data_dir: str | None = None) -> int:
                         if r.font.color is not None and r.font.color.rgb is not None
                         and str(r.font.color.rgb).upper() == "D0021B"]
             check("Word 保留红色文字", len(red_runs) >= 1)
+
+        # ------------------------------------------------- 7.1b 导出 Markdown(.md)
+        md_path = os.path.join(data_dir, "exported_note.md")
+        export_note_to_markdown(window2.db, target_id, md_path)
+        md_text = open(md_path, encoding="utf-8").read()
+        md_assets = os.path.join(data_dir, "exported_note_assets")
+        md_images = os.listdir(md_assets) if os.path.isdir(md_assets) else []
+        check("Markdown：文件与标题",
+              os.path.getsize(md_path) > 0
+              and md_text.startswith("# 生活经验测试文档"), md_text[:60])
+        check("Markdown：保留粗体 / 下划线",
+              "**" in md_text and "<u>" in md_text)
+        check("Markdown：保留表格",
+              "|" in md_text and "---" in md_text)
+        check("Markdown：图片落盘并引用",
+              len([name for name in md_images if name.endswith(".png")]) >= 2
+              and "![图片]" in md_text
+              and "lnimg://" not in md_text and "lnrow://" not in md_text,
+              str(md_images))
+
+        # ------------------------------------------------- 7.1c 新界面对话框
+        batch_dialog = BatchExportDialog(window2.db, None, True, window2)
+        check("批量导出：默认格式与数量",
+              batch_dialog.result_values()[0] == "markdown"
+              and batch_dialog.count_label.text().startswith("将导出"),
+              batch_dialog.count_label.text())
+        batch_dialog.close()
+        settings_dialog = SettingsDialog(
+            window2.settings, data_dir, app_main.APP_VERSION,
+            DEFAULT_PAGE_WIDTH, True, window2)
+        check("设置：包含启动 / 页面 / 数据三类选项",
+              settings_dialog.restore_tabs is not None
+              and settings_dialog.width_combo.count() >= 4
+              and settings_dialog.findChildren(type(settings_dialog.width_combo)))
+        settings_dialog.close()
+        shortcut_dialog = ShortcutsDialog(window2)
+        shortcut_html = shortcut_dialog._html()
+        check("快捷键说明：覆盖保存 / 标签 / 搜索",
+              all(key in shortcut_html for key in ("Ctrl+S", "Ctrl+W", "Ctrl+F")))
+        shortcut_dialog.close()
+        picker = FolderPickerDialog(
+            window2.db, "移动文件夹", None,
+            exclude_folder_id=big_folder, parent=window2)
+        check("移动对话框：可继续选择其他目录",
+              picker.tree.topLevelItemCount() >= 1)
+        picker.close()
 
         # ------------------------------------------------- 7.2 文字集 / 纯文本粘贴
         set_group = window.db.create_group("文字集测试")

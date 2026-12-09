@@ -58,14 +58,14 @@ def main() -> None:
             gid = group["id"]
     if gid is None:
         gid = db.create_group("生活经验")
-    window.reload_groups()
+    window.library.refresh()
 
     existing = [n for n in db.list_notes() if n["title"] == "露营记录（图片行示例）"]
     if existing:
         note_id = existing[0]["id"]
     else:
         note_id = db.create_note(gid, title="露营记录（图片行示例）")
-    window.reload_notes()
+    window.library.refresh()
     window.open_note(note_id, force=True)
 
     editor = window.editor

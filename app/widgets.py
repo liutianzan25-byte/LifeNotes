@@ -445,11 +445,11 @@ class GroupNameDialog(QDialog):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(22, 20, 22, 18)
         layout.setSpacing(10)
-        label = QLabel("分组名称", self)
+        label = QLabel("文件夹名称", self)
         label.setObjectName("PaneTitle")
         layout.addWidget(label)
         self.edit = QLineEdit(initial, self)
-        self.edit.setPlaceholderText("例如：生活点滴 / 工作经验 / 读书笔记")
+        self.edit.setPlaceholderText("例如：生活记录 / 工作经验 / 读书笔记")
         layout.addWidget(self.edit)
         self.hint = QLabel("", self)
         self.hint.setStyleSheet(f"color: {COLORS['danger']}; font-size: 9pt;")
@@ -471,7 +471,7 @@ class GroupNameDialog(QDialog):
 
     def _on_accept(self) -> None:
         if not self.edit.text().strip():
-            self.hint.setText("分组名称不能为空。")
+            self.hint.setText("文件夹名称不能为空。")
             return
         self.accept()
 

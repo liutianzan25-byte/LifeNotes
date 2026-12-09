@@ -1,8 +1,6 @@
-# -*- mode: python ; coding: utf-8 -*-
-"""PyInstaller 打包配置：生成免解压的文件夹版 dist\\LifeNotes\\LifeNotes.exe。
-
-文件夹版不写任何临时目录，启动更快、兼容性最好（推荐分发）。
-"""
+﻿# -*- mode: python ; coding: utf-8 -*-
+"""PyInstaller 鎵撳寘閰嶇疆锛氱敓鎴愬厤瑙ｅ帇鐨勬枃浠跺す鐗?dist\\LifeNotes\\LifeNotes.exe銆?
+鏂囦欢澶圭増涓嶅啓浠讳綍涓存椂鐩綍锛屽惎鍔ㄦ洿蹇€佸吋瀹规€ф渶濂斤紙鎺ㄨ崘鍒嗗彂锛夈€?"""
 
 APP_NAME = "LifeNotes"
 
@@ -43,7 +41,7 @@ a = Analysis(
     ["main.py"],
     pathex=["."],
     binaries=[],
-    datas=[("assets/app.ico", "assets")],
+    datas=[("assets/app.ico", "assets"), ("assets/check.png", "assets")],
     hiddenimports=["selftest"],
     hookspath=[],
     hooksconfig={},

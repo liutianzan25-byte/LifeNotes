@@ -49,8 +49,8 @@ def main() -> None:
     db: Database = window.db
     gid = db.create_group("生活经验")
     note_id = db.create_note(gid, title="露营记录（文字集示例）")
-    window.reload_groups()
-    window.reload_notes()
+    window.library.refresh()
+    window.library.refresh()
     window.open_note(note_id, force=True)
     app.processEvents()
 
@@ -73,7 +73,7 @@ def main() -> None:
     editor.moveCursor(QTextCursor.End)
     editor.insertPlainText("\n点卡片右上角的铅笔即可编辑（右键也有「编辑文字集」），两张卡片可以并排。")
     window.save_current()
-    window.reload_notes()
+    window.library.refresh()
     app.processEvents()
 
     def shot() -> None:

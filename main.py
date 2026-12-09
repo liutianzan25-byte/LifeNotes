@@ -8,10 +8,10 @@ from __future__ import annotations
 import argparse
 import base64
 import copy
+import json
 import os
 import re
 import sys
-from datetime import datetime
 from typing import Optional
 
 from PySide6.QtCore import (
@@ -40,11 +40,11 @@ from PySide6.QtGui import (
     QPixmap,
 )
 from PySide6.QtWidgets import (  # noqa: E402
-    QGraphicsBlurEffect,
     QApplication,
     QDialog,
     QFileDialog,
     QFrame,
+    QGraphicsBlurEffect,
     QHBoxLayout,
     QInputDialog,
     QLabel,
@@ -52,9 +52,12 @@ from PySide6.QtWidgets import (  # noqa: E402
     QMainWindow,
     QMenu,
     QMessageBox,
+    QProgressDialog,
     QPushButton,
-    QSplitter,
+    QStackedWidget,
+    QTabBar,
     QToolBar,
+    QToolButton,
     QVBoxLayout,
     QWidget,
 )
@@ -62,7 +65,14 @@ from PySide6.QtWidgets import (  # noqa: E402
 from app import paths, theme
 from app.database import (
     DuplicateNameError,
+    FolderMoveError,
     Database,
+)
+from app.dialogs import (
+    BatchExportDialog,
+    FolderPickerDialog,
+    SettingsDialog,
+    ShortcutsDialog,
 )
 from app.editor import (
     COLOR_BLACK,
@@ -75,6 +85,8 @@ from app.editor import (
     NoteEditor,
 )
 from app.export_docx import export_note_to_docx, is_available as docx_available
+from app.export_markdown import export_note_to_markdown
+from app.library import LibraryPage
 from app.text_set import TEXT_SET_RE, plain_text as text_set_plain_text, render_card
 from app.text_set_dialog import TextSetEditor
 from app.theme import COLORS
@@ -86,27 +98,22 @@ from app.image_row import (
     render_row,
 )
 from app.widgets import (
-    ALL_GROUP,
-    UNGROUPED,
     GroupNameDialog,
-    GroupSidebar,
     ImagePreviewDialog,
     ImageSizeDialog,
-    NoteFlyout,
     PageWidthDialog,
     TableSizeDialog,
 )
 
 APP_TITLE = "生活笔记 LifeNotes"
-APP_VERSION = "1.0.0"
+APP_VERSION = "2.0.1"
 IMAGE_RE = re.compile(r"lnimg://([A-Za-z0-9_\-]+)")
 ROW_RE = re.compile(r"lnrow://([A-Za-z0-9_\-]+)")
 IMAGE_FILTER = "图片文件 (*.png *.jpg *.jpeg *.bmp *.gif *.webp *.tif *.tiff);;所有文件 (*.*)"
-NOTE_FLYOUT_WIDTH = 300          # 文档列表浮层的最大宽度
-NOTE_FLYOUT_GAP = 8              # 浮层与窗口左 / 上边缘的间距
-SIDEBAR_WIDTH = 210              # 分组栏固定宽度（不随窗口拖动变窄）
-MIN_WINDOW_WIDTH = 920           # 显示分组栏时的最小宽度：顶部按钮全部可见
-MIN_WINDOW_WIDTH_HIDDEN = 720    # 隐藏分组栏时的最小宽度（标题/logo 让位）
+RAIL_WIDTH = 64                   # 最左侧五个功能图标栏
+TAB_STRIP_HEIGHT = 48             # “我的文件” + 文档标签栏
+MIN_WINDOW_WIDTH = 860
+_DEFAULT_CONTEXT = object()       # 新建文档 / 文件夹时按当前页面推断位置
 
 
 class _NoToolTipFilter(QObject):
@@ -205,28 +212,26 @@ class MainWindow(QMainWindow):
         if app is not None:
             app.installEventFilter(self._no_tooltip_filter)
         self.current_note_id: Optional[int] = None
-        self.current_group_key = ALL_GROUP
         self._loading = False
         self._dirty = False
         self.settings = QSettings(paths.settings_file(), QSettings.IniFormat)
-        self._flyout_mode = "group"
-        self._flyout_filter_installed = False
+        self._current_view = "home"
+        self._switching_tabs = False
+        self._tab_state: dict[int, tuple[int, int]] = {}
+        self._settings_dialog = None
+        self._toast_timer = None
 
         self.db.bootstrap_welcome()
 
         self._build_ui()
         self._build_actions()
-        self._build_menus()
-
-        self.reload_groups()
-        self.reload_notes()
         self._restore_view_settings()
         self._restore_geometry()
-        self._open_initial_note()
+        self._restore_session()
         self.update_status()
 
     def _restore_view_settings(self) -> None:
-        """恢复上次的缩放比例、页宽与分组栏显隐。"""
+        """恢复缩放与页宽；旧版本留下的“整页缩小”设置只迁移一次。"""
         try:
             zoom = float(self.settings.value("zoom", 1.0))
         except (TypeError, ValueError):
@@ -237,99 +242,144 @@ class MainWindow(QMainWindow):
             page_width = DEFAULT_PAGE_WIDTH
         fit_value = self.settings.value("fit_width", True)
         fit = str(fit_value).lower() not in ("false", "0", "no", "")
-        show_groups = str(self.settings.value("show_groups", True)).lower() not in (
-            "false", "0", "no", "")
+        try:
+            layout_revision = int(self.settings.value("text_layout_revision", 0) or 0)
+        except (TypeError, ValueError):
+            layout_revision = 0
+        if layout_revision < 1:
+            # 旧版会随着窗口拖动把整页缩到 85% 左右，正文只有 9pt 多。
+            # 这里一次性回到标准页宽 + 100%，之后窗口大小不再改变字号。
+            page_width = DEFAULT_PAGE_WIDTH
+            zoom = 1.0
+            fit = True
+            self.settings.setValue("page_width", page_width)
+            self.settings.setValue("zoom", zoom)
+            self.settings.setValue("fit_width", fit)
+            self.settings.setValue("text_layout_revision", 1)
         self.editor.set_fit_to_window(fit)
         self.act_fit_width.setChecked(fit)
         self.editor.set_page_width(page_width, reflow=False)
         self.editor.set_zoom(max(MIN_ZOOM, min(MAX_ZOOM, zoom)), reflow=False)
-        self.set_sidebar_visible(show_groups)
         self.update_zoom_status()
         self._update_page_width()
 
     # ------------------------------------------------------------ 界面搭建
+    def _rail_button(self, icon_name: str, text: str, slot) -> QToolButton:
+        button = QToolButton(self.rail)
+        button.setObjectName("NavButton")
+        button.setText(text)
+        icon = theme.icon(icon_name, COLORS["text_muted"], 21)
+        normal = icon.pixmap(QSize(42, 42))
+        if not normal.isNull():
+            faded = QPixmap(normal.size())
+            faded.setDevicePixelRatio(normal.devicePixelRatio())
+            faded.fill(Qt.transparent)
+            painter = QPainter(faded)
+            painter.setOpacity(0.35)
+            painter.drawPixmap(0, 0, normal)
+            painter.end()
+            icon.addPixmap(faded, QIcon.Disabled, QIcon.Off)
+        button.setIcon(icon)
+        button.setIconSize(QSize(21, 21))
+        button.setToolButtonStyle(Qt.ToolButtonTextUnderIcon)
+        button.setCursor(Qt.PointingHandCursor)
+        button.setFixedSize(52, 56)
+        button.clicked.connect(slot)
+        return button
+
     def _build_ui(self) -> None:
         self.setWindowTitle(APP_TITLE)
         self.setStyleSheet(theme.stylesheet())
         icon_path = paths.resource_path(os.path.join("assets", "app.ico"))
-        if os.path.exists(icon_path):
-            self.setWindowIcon(QIcon(icon_path))
+        app_icon = QIcon(icon_path) if os.path.exists(icon_path) else theme.icon(
+            "doc", COLORS["accent"], 24)
+        if not app_icon.isNull():
+            self.setWindowIcon(app_icon)
 
         central = QWidget(self)
-        root = QVBoxLayout(central)
+        root = QHBoxLayout(central)
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(0)
 
-        # ---------------- 顶部栏
-        header = QWidget(central)
-        header.setObjectName("Header")
-        header.setFixedHeight(60)
-        header_layout = QHBoxLayout(header)
-        header_layout.setContentsMargins(18, 0, 18, 0)
-        header_layout.setSpacing(12)
+        # ---------------- 最左侧：五个固定功能块
+        self.rail = QFrame(central)
+        self.rail.setObjectName("NavRail")
+        self.rail.setFixedWidth(RAIL_WIDTH)
+        rail_layout = QVBoxLayout(self.rail)
+        rail_layout.setContentsMargins(6, 12, 6, 12)
+        rail_layout.setSpacing(6)
 
-        # 折叠 / 展开分组栏（专注模式）
-        from PySide6.QtWidgets import QToolButton
+        self.logo_btn = QToolButton(self.rail)
+        self.logo_btn.setObjectName("NavButton")
+        self.logo_btn.setIcon(app_icon)
+        self.logo_btn.setIconSize(QSize(28, 28))
+        self.logo_btn.setFixedSize(52, 48)
+        self.logo_btn.setCursor(Qt.PointingHandCursor)
+        self.logo_btn.clicked.connect(self.show_home)
+        rail_layout.addWidget(self.logo_btn, 0, Qt.AlignHCenter)
+        rail_layout.addSpacing(8)
 
-        self.pane_toggle_btn = QToolButton(header)
-        self.pane_toggle_btn.setIcon(theme.icon("panes", COLORS["text_muted"], 18))
-        self.pane_toggle_btn.setCursor(Qt.PointingHandCursor)
-        self.pane_toggle_btn.clicked.connect(lambda: self.toggle_focus_mode())
-        header_layout.addWidget(self.pane_toggle_btn)
-        header_layout.addSpacing(-6)
+        self.file_btn = self._rail_button("doc", "文件", self.show_current_files)
+        self.file_btn.setCheckable(True)
+        self.search_btn = self._rail_button("search", "搜索", self.find_current_document)
+        self.export_btn = self._rail_button("export", "导出", self.show_export_menu)
+        self.shortcuts_btn = self._rail_button("keyboard", "快捷键", self.show_shortcuts)
+        self.settings_btn = self._rail_button("settings", "设置", self.show_settings)
+        for button in (self.file_btn, self.search_btn, self.export_btn,
+                       self.shortcuts_btn, self.settings_btn):
+            rail_layout.addWidget(button, 0, Qt.AlignHCenter)
+        rail_layout.addStretch(1)
+        root.addWidget(self.rail)
 
-        logo = QLabel(header)
-        logo.setPixmap(theme.icon("doc", COLORS["accent"], 22).pixmap(22, 22))
-        header_layout.addWidget(logo)
-        title = QLabel("生活笔记", header)
-        title.setObjectName("AppTitle")
-        header_layout.addWidget(title)
-        header_layout.addSpacing(18)
-        self.title_label = title
-        self.logo_label = logo
+        # ---------------- 右侧：标签栏 + 内容区
+        right = QWidget(central)
+        right_layout = QVBoxLayout(right)
+        right_layout.setContentsMargins(0, 0, 0, 0)
+        right_layout.setSpacing(0)
 
-        self.search_edit = QLineEdit(header)
-        self.search_edit.setObjectName("SearchBox")
-        self.search_edit.setPlaceholderText("搜索标题 / 正文…")
-        self.search_edit.setClearButtonEnabled(True)
-        self.search_edit.setFixedWidth(420)
-        self.search_edit.addAction(
-            theme.icon("search", COLORS["text_faint"], 17), QLineEdit.LeadingPosition
-        )
-        self.search_edit.setMinimumWidth(150)
-        header_layout.addWidget(self.search_edit)
-        header_layout.addStretch(1)
+        tab_strip = QWidget(right)
+        tab_strip.setObjectName("TabStrip")
+        tab_strip.setFixedHeight(TAB_STRIP_HEIGHT)
+        tab_layout = QHBoxLayout(tab_strip)
+        tab_layout.setContentsMargins(12, 0, 10, 0)
+        tab_layout.setSpacing(6)
 
-        self.export_btn = QPushButton("导出 Word", header)
-        self.export_btn.setObjectName("Ghost")
-        self.export_btn.setIcon(theme.icon("word", COLORS["text_muted"], 16))
-        self.export_btn.setCursor(Qt.PointingHandCursor)
-        self.export_btn.clicked.connect(lambda: self.export_current_docx())
-        header_layout.addWidget(self.export_btn)
+        self.tabs = QTabBar(tab_strip)
+        self.tabs.setObjectName("OpenTabs")
+        self.tabs.setDrawBase(False)
+        self.tabs.setExpanding(False)
+        self.tabs.setMovable(False)
+        self.tabs.setTabsClosable(False)
+        self.tabs.setUsesScrollButtons(True)
+        self.tabs.setElideMode(Qt.ElideRight)
+        self.tabs.setIconSize(QSize(16, 16))
+        self.tabs.setDocumentMode(True)
+        self.tabs.setFocusPolicy(Qt.NoFocus)
+        self.tabs.addTab(theme.icon("home", COLORS["accent_text"], 16), "我的文件")
+        self.tabs.setTabData(0, None)
+        self.tabs.currentChanged.connect(self._on_tab_changed)
+        self.tabs.tabBarClicked.connect(self._on_tab_clicked)
+        tab_layout.addWidget(self.tabs, 1)
 
-        self.new_note_btn = QPushButton("＋ 新建文档", header)
-        self.new_note_btn.setObjectName("Primary")
-        self.new_note_btn.setCursor(Qt.PointingHandCursor)
-        self.new_note_btn.clicked.connect(lambda: self.new_note())
-        header_layout.addWidget(self.new_note_btn)
-        root.addWidget(header)
+        self.new_tab_btn = QToolButton(tab_strip)
+        self.new_tab_btn.setObjectName("NavButton")
+        self.new_tab_btn.setIcon(theme.icon("plus", COLORS["text_muted"], 18))
+        self.new_tab_btn.setIconSize(QSize(18, 18))
+        self.new_tab_btn.setFixedSize(30, 30)
+        self.new_tab_btn.setCursor(Qt.PointingHandCursor)
+        self.new_tab_btn.clicked.connect(lambda: self.new_note())
+        tab_layout.addWidget(self.new_tab_btn)
+        right_layout.addWidget(tab_strip)
 
-        # ---------------- 两栏主体：分组栏 + 编辑区（文档列表改为按需浮层）
-        splitter = QSplitter(Qt.Horizontal, central)
-        splitter.setChildrenCollapsible(False)
-        splitter.setHandleWidth(1)
-        self.splitter = splitter
+        self.stack = QStackedWidget(right)
+        self.library = LibraryPage(self.db, self.stack)
+        self.stack.addWidget(self.library)
 
-        self.sidebar = GroupSidebar(splitter)
-        # 分组栏固定宽度：拖动窗口时不再被 QSplitter 挤窄，布局更稳定
-        self.sidebar.setFixedWidth(SIDEBAR_WIDTH)
-        splitter.addWidget(self.sidebar)
-
-        editor_pane = QWidget(splitter)
+        editor_pane = QWidget(self.stack)
         editor_pane.setObjectName("EditorPane")
         editor_layout = QVBoxLayout(editor_pane)
-        editor_layout.setContentsMargins(14, 12, 14, 12)
-        editor_layout.setSpacing(10)
+        editor_layout.setContentsMargins(14, 10, 14, 12)
+        editor_layout.setSpacing(8)
 
         self.toolbar = QToolBar(editor_pane)
         self.toolbar.setObjectName("EditorToolbar")
@@ -364,7 +414,6 @@ class MainWindow(QMainWindow):
         page_layout.addWidget(self.find_bar)
         page_layout.addWidget(self.editor, 1)
 
-        # 纸张卡片居中显示，宽度随页宽/缩放变化；专注模式下铺满
         page_row = QHBoxLayout()
         page_row.setContentsMargins(0, 0, 0, 0)
         page_row.setSpacing(0)
@@ -375,75 +424,35 @@ class MainWindow(QMainWindow):
         self._page_row = page_row
         self.editor_pane = editor_pane
         self.editor_pane.installEventFilter(self)
+        self.stack.addWidget(editor_pane)
+        self.stack.setCurrentWidget(self.library)
+        right_layout.addWidget(self.stack, 1)
+        root.addWidget(right, 1)
 
-        self.placeholder = QWidget(editor_pane)
-        self.placeholder.setObjectName("Placeholder")
-        placeholder_layout = QVBoxLayout(self.placeholder)
-        placeholder_layout.setAlignment(Qt.AlignCenter)
-        empty_icon = QLabel(self.placeholder)
-        empty_icon.setPixmap(theme.icon("doc", COLORS["border_strong"], 56).pixmap(56, 56))
-        empty_icon.setAlignment(Qt.AlignCenter)
-        placeholder_layout.addWidget(empty_icon)
-        empty_text = QLabel("点击左侧分组选择文档，或点击右上角“新建文档”", self.placeholder)
-        empty_text.setObjectName("Empty")
-        empty_text.setAlignment(Qt.AlignCenter)
-        placeholder_layout.addWidget(empty_text)
-        editor_layout.addWidget(self.placeholder, 1)
-        self.placeholder.hide()
-
-        splitter.addWidget(editor_pane)
-        splitter.setStretchFactor(0, 0)
-        splitter.setStretchFactor(1, 1)
-        splitter.setSizes([210, 1000])
-        splitter.splitterMoved.connect(lambda _pos, _index: self._on_splitter_moved())
-        root.addWidget(splitter, 1)
         self.setCentralWidget(central)
         self._central = central
 
-        # 文档列表浮层：不占布局宽度，点分组时像抽屉一样盖住分组栏
-        self.note_flyout = NoteFlyout(central)
-        self.note_pane = self.note_flyout.note_pane
-        self.note_flyout.closed.connect(self.hide_note_list)
-        self.note_flyout.hide()
-
-        # ---------------- 状态栏
-        bar = self.statusBar()
-        self.status_msg = QLabel("就绪", self)
-        self.status_saved = QLabel("", self)
-        self.status_saved.setStyleSheet(f"color: {COLORS['text_muted']}; padding-left: 12px;")
-        self.status_zoom = QLabel("", self)
-        self.status_zoom.setStyleSheet(f"color: {COLORS['text_muted']}; padding-left: 12px;")
-        self.status_path = QLabel(self._elided_path(), self)
-        self.status_path.setStyleSheet(f"color: {COLORS['text_faint']}; padding-left: 12px;")
-        self.status_open_btn = QPushButton("打开数据目录", self)
-        self.status_open_btn.setObjectName("Ghost")
-        self.status_open_btn.setCursor(Qt.PointingHandCursor)
-        bar.addWidget(self.status_msg, 1)
-        bar.addPermanentWidget(self.status_saved)
-        bar.addPermanentWidget(self.status_zoom)
-        bar.addPermanentWidget(self.status_path)
-        bar.addPermanentWidget(self.status_open_btn)
+        # ---------------- 悬浮提示条（不占布局，操作后短暂出现）
+        self.toast = QLabel(central)
+        self.toast.setObjectName("Toast")
+        self.toast.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        self.toast.setAlignment(Qt.AlignCenter)
+        self.toast.hide()
+        self._toast_timer = QTimer(self)
+        self._toast_timer.setSingleShot(True)
+        self._toast_timer.setInterval(2400)
+        self._toast_timer.timeout.connect(self.toast.hide)
 
         # ---------------- 信号
-        self._search_timer = QTimer(self)
-        self._search_timer.setSingleShot(True)
-        self._search_timer.setInterval(220)
-        self._search_timer.timeout.connect(self.run_search)
-        self.search_edit.textChanged.connect(lambda _t: self._search_timer.start())
-        self.search_edit.returnPressed.connect(self.run_search)
-
-        self.sidebar.groupSelected.connect(self._on_group_selected)
-        self.sidebar.groupClicked.connect(self._on_group_clicked)
-        self.sidebar.addGroupRequested.connect(lambda: self.new_group())
-        self.sidebar.list.customContextMenuRequested.connect(self._on_group_context_menu)
-
-        self.note_pane.noteActivated.connect(self.open_note)
-        self.note_pane.noteContextMenuRequested.connect(self._on_note_context_menu)
-        self.note_pane.clearSearchRequested.connect(self.clear_search)
-        self.note_pane.newNoteRequested.connect(lambda: self.new_note())
+        self.library.noteActivated.connect(self.open_note)
+        self.library.newFolderRequested.connect(self.new_group)
+        self.library.newNoteRequested.connect(self.new_note)
+        self.library.batchExportRequested.connect(self.batch_export)
+        self.library.folderContextRequested.connect(self._on_folder_context_menu)
+        self.library.noteContextRequested.connect(self._on_note_context_menu)
+        self.library.itemDropped.connect(self._on_item_dropped)
 
         self.title_edit.textEdited.connect(self._on_meta_changed)
-        self.status_open_btn.clicked.connect(lambda: self.open_data_dir())
 
         self.editor.textChanged.connect(self._on_text_changed)
         self.editor.cursorPositionChanged.connect(self._sync_format_actions)
@@ -476,34 +485,61 @@ class MainWindow(QMainWindow):
         self._scale_overlay = None
         self._scale_timer = None
         self._pending_zoom = None
+        self._refresh_nav_state()
 
-    # ------------------------------------------------------------ 动作/菜单
+    # ------------------------------------------------------------ 动作
     def _icon_action(self, icon_name: str, text: str, slot, shortcut: str = "",
                      checkable: bool = False, tooltip: str = "") -> QAction:
         action = QAction(theme.icon(icon_name, COLORS["text"], 18), text, self)
         if shortcut:
             action.setShortcut(QKeySequence(shortcut))
         action.setCheckable(checkable)
+        if tooltip:
+            action.setToolTip(tooltip)
         action.triggered.connect(slot)
         return action
 
     def _build_actions(self) -> None:
-        self.act_new_note = self._icon_action("doc", "新建文档", lambda: self.new_note(), "Ctrl+N")
-        self.act_new_group = self._icon_action("folder", "新建分组…", lambda: self.new_group(),
-                                               "Ctrl+Shift+N")
-        self.act_save = self._icon_action("save", "保存", lambda: self.save_current(manual=True),
-                                          "Ctrl+S")
+        self.act_new_note = self._icon_action(
+            "doc", "新建文档", lambda: self.new_note(), "Ctrl+N")
+        self.act_new_group = self._icon_action(
+            "folder", "新建文件夹…", lambda: self.new_group(), "Ctrl+Shift+N")
+        self.act_save = self._icon_action(
+            "save", "保存", lambda: self.save_current(manual=True), "Ctrl+S")
+        self.act_close_tab = QAction("关闭当前标签", self)
+        self.act_close_tab.setShortcut(QKeySequence("Ctrl+W"))
+        self.act_close_tab.triggered.connect(self.close_current_tab)
+        self.act_home = QAction("我的文件", self)
+        self.act_home.setShortcut(QKeySequence("Ctrl+Shift+O"))
+        self.act_home.triggered.connect(self.show_home)
         self.act_quit = QAction("退出", self)
         self.act_quit.setShortcut(QKeySequence("Ctrl+Q"))
         self.act_quit.triggered.connect(lambda: self.close())
+        self.act_shortcuts = QAction("快捷键说明", self)
+        self.act_shortcuts.setShortcut(QKeySequence("F1"))
+        self.act_shortcuts.triggered.connect(self.show_shortcuts)
+        self.act_settings = QAction("设置", self)
+        self.act_settings.setShortcut(QKeySequence("Ctrl+,"))
+        self.act_settings.triggered.connect(self.show_settings)
+        self.act_next_tab = QAction("下一个标签", self)
+        self.act_next_tab.setShortcut(QKeySequence("Ctrl+Tab"))
+        self.act_next_tab.triggered.connect(lambda: self.cycle_tab(1))
+        self.act_prev_tab = QAction("上一个标签", self)
+        self.act_prev_tab.setShortcut(QKeySequence("Ctrl+Shift+Tab"))
+        self.act_prev_tab.triggered.connect(lambda: self.cycle_tab(-1))
+        self._tab_actions = []
+        for index in range(9):
+            action = QAction(f"切换到第 {index + 1} 个标签", self)
+            action.setShortcut(QKeySequence(f"Ctrl+{index + 1}"))
+            action.triggered.connect(lambda _checked=False, i=index: self.activate_tab(i))
+            self._tab_actions.append(action)
 
-        self.act_bold = self._icon_action("bold", "粗体", lambda: self._toggle_bold(True),
-                                          checkable=True, tooltip="粗体")
-        self.act_underline = self._icon_action("underline", "下划线",
-                                               lambda: self._toggle_underline(True),
-                                               checkable=True, tooltip="下划线")
-        self.act_clear_format = self._icon_action("clear-format", "清除格式",
-                                                  lambda: self.editor.clear_format())
+        self.act_bold = self._icon_action(
+            "bold", "粗体", lambda: self._toggle_bold(True), checkable=True)
+        self.act_underline = self._icon_action(
+            "underline", "下划线", lambda: self._toggle_underline(True), checkable=True)
+        self.act_clear_format = self._icon_action(
+            "clear-format", "清除格式", lambda: self.editor.clear_format())
 
         self.color_actions = []
         for label, color in (("黑色", COLOR_BLACK), ("红色", COLOR_RED),
@@ -512,53 +548,37 @@ class MainWindow(QMainWindow):
             action.triggered.connect(lambda _checked=False, c=color: self._apply_color(c))
             self.color_actions.append(action)
 
-        self.act_insert_table = self._icon_action("table", "插入表格…",
-                                                  lambda: self.insert_table(), "Ctrl+T",
-                                                  tooltip="插入表格 (Ctrl+T)")
+        self.act_insert_table = self._icon_action(
+            "table", "插入表格…", lambda: self.insert_table(), "Ctrl+T")
         self.act_insert_image_row = self._icon_action(
-            "image-row", "插入图片行…", lambda: self.insert_image_row(), "Ctrl+Shift+I",
-            tooltip="插入图片行：整页宽画布，可摆放图片、拖四角/四边拉伸并为图片添加说明（Ctrl+Shift+I）")
+            "image-row", "插入图片行…", lambda: self.insert_image_row(), "Ctrl+Shift+I")
         self.act_insert_text_set = self._icon_action(
-            "text-set", "插入文字集…", lambda: self.insert_text_set(), "Ctrl+Shift+K",
-            tooltip="插入文字集：把不想显示在正文里的文字折叠成一张卡片（Ctrl+Shift+K）")
+            "text-set", "插入文字集…", lambda: self.insert_text_set(), "Ctrl+Shift+K")
         self.act_insert_cell_image = self._icon_action(
-            "image", "在单元格插入图片…", lambda: self.insert_cell_image(),
-            tooltip="在表格单元格里插入图片（按单元格宽度自适应）")
-        self.act_image_size = self._icon_action("resize", "图片尺寸…",
-                                                lambda: self.adjust_image_size(),
-                                                tooltip="设置选中图片的尺寸")
-        self.act_zoom_in = self._icon_action("zoom-in", "放大", lambda: self.zoom_by(1.1),
-                                             tooltip="放大（Ctrl+滚轮 / Ctrl+=）")
+            "image", "在单元格插入图片…", lambda: self.insert_cell_image())
+        self.act_image_size = self._icon_action(
+            "resize", "图片尺寸…", lambda: self.adjust_image_size())
+        self.act_zoom_in = self._icon_action(
+            "zoom-in", "放大", lambda: self.zoom_by(1.1))
         self.act_zoom_in.setShortcuts([QKeySequence("Ctrl+="), QKeySequence("Ctrl++")])
-        self.act_zoom_out = self._icon_action("zoom-out", "缩小", lambda: self.zoom_by(1 / 1.1),
-                                              "Ctrl+-", tooltip="缩小（Ctrl+滚轮 / Ctrl+-）")
-        self.act_zoom_reset = self._icon_action("page-width", "实际大小（100%）",
-                                                lambda: self.zoom_reset(), "Ctrl+0",
-                                                tooltip="恢复 100% 显示")
-        self.act_page_width = self._icon_action("page-width", "页面宽度…",
-                                                lambda: self.choose_page_width(),
-                                                tooltip="设置页面宽度（窗口更窄时会自动缩小）")
-        self.act_focus_mode = QAction("专注模式（隐藏分组栏）", self)
-        self.act_focus_mode.setCheckable(True)
-        self.act_focus_mode.setShortcut(QKeySequence("Ctrl+Shift+H"))
-        self.act_focus_mode.triggered.connect(lambda checked: self.set_focus_mode(checked))
-        self.act_show_groups = QAction("显示分组栏", self)
-        self.act_show_groups.setCheckable(True)
-        self.act_show_groups.setChecked(True)
-        self.act_show_groups.triggered.connect(
-            lambda checked: self.set_sidebar_visible(checked))
+        self.act_zoom_out = self._icon_action(
+            "zoom-out", "缩小", lambda: self.zoom_by(1 / 1.1), "Ctrl+-")
+        self.act_zoom_reset = self._icon_action(
+            "page-width", "实际大小（100%）", lambda: self.zoom_reset(), "Ctrl+0")
+        self.act_page_width = self._icon_action(
+            "page-width", "页面宽度…", lambda: self.choose_page_width())
         self.act_fit_width = QAction("页面宽度自动适应窗口", self)
         self.act_fit_width.setCheckable(True)
         self.act_fit_width.setChecked(True)
         self.act_fit_width.triggered.connect(lambda checked: self.set_fit_width(checked))
-        self.act_bullets = self._icon_action("bullets", "项目符号",
-                                             lambda: self.editor.insert_bullet_list())
+        self.act_bullets = self._icon_action(
+            "bullets", "项目符号", lambda: self.editor.insert_bullet_list())
         self.act_undo = self._icon_action("undo", "撤销", lambda: self.editor.undo())
         self.act_undo.setShortcut(QKeySequence.StandardKey.Undo)
         self.act_redo = self._icon_action("redo", "重做", lambda: self.editor.redo())
         self.act_redo.setShortcut(QKeySequence.StandardKey.Redo)
-        self.act_find = self._icon_action("search", "查找…",
-                                          lambda: self.find_bar.activate())
+        self.act_find = self._icon_action(
+            "search", "在本文中查找…", lambda: self.find_current_document(), "Ctrl+F")
 
         self.act_cut = QAction("剪切", self)
         self.act_cut.setShortcut(QKeySequence.StandardKey.Cut)
@@ -573,36 +593,33 @@ class MainWindow(QMainWindow):
         self.act_select_all.setShortcut(QKeySequence.StandardKey.SelectAll)
         self.act_select_all.triggered.connect(lambda: self.editor.selectAll())
 
-        self.act_export_docx = self._icon_action("word", "导出为 Word（.docx）…",
-                                                 lambda: self.export_current_docx())
-        self.act_export_note = self._icon_action("file-html", "导出为 HTML…",
-                                                 lambda: self.export_current_note())
+        self.act_export_markdown = self._icon_action(
+            "markdown", "导出为 Markdown（.md）…", lambda: self.export_current_markdown())
+        self.act_export_docx = self._icon_action(
+            "word", "导出为 Word（.docx）…", lambda: self.export_current_docx())
+        self.act_export_note = self._icon_action(
+            "file-html", "导出为 HTML…", lambda: self.export_current_note())
+        self.act_batch_export = self._icon_action(
+            "batch", "批量导出…", lambda: self.batch_export(None))
 
-        self.act_open_dir = QAction("打开数据目录", self)
-        self.act_open_dir.triggered.connect(lambda: self.open_data_dir())
-        self.act_change_dir = QAction("更改数据目录…", self)
-        self.act_change_dir.triggered.connect(lambda: self.change_data_dir())
-        self.act_export_json = QAction("导出全部数据（JSON）…", self)
-        self.act_export_json.triggered.connect(lambda: self.export_json())
-        self.act_import_json = QAction("导入数据（JSON）…", self)
-        self.act_import_json.triggered.connect(lambda: self.import_json())
-        self.act_backup_zip = QAction("备份数据（ZIP）…", self)
-        self.act_backup_zip.triggered.connect(lambda: self.backup_zip())
-        self.act_gc = QAction("清理未使用的数据", self)
-        self.act_gc.triggered.connect(lambda: self.cleanup_images())
-        self.act_stats = QAction("数据统计", self)
-        self.act_stats.triggered.connect(lambda: self.show_stats())
-        self.act_help = QAction("使用说明", self)
-        self.act_help.triggered.connect(lambda: self.show_help())
-        self.act_migrate_help = QAction("数据迁移说明", self)
-        self.act_migrate_help.triggered.connect(lambda: self.show_migration_help())
-        self.act_about = QAction("关于", self)
-        self.act_about.triggered.connect(lambda: self.show_about())
+        self.act_preview = QAction("在浏览器中预览", self)
+        self.act_preview.triggered.connect(self.preview_current_note)
 
-        for action in (self.act_bold, self.act_underline, self.act_insert_table,
-                       self.act_insert_image_row, self.act_insert_cell_image,
-                       self.act_bullets, self.act_undo, self.act_redo,
-                       self.act_save, self.act_find, self.act_export_docx):
+        for action in (
+                self.act_new_note, self.act_new_group, self.act_save,
+                self.act_close_tab, self.act_home, self.act_quit,
+                self.act_shortcuts, self.act_settings, self.act_next_tab,
+                self.act_prev_tab, self.act_bold, self.act_underline,
+                self.act_insert_table, self.act_insert_image_row,
+                self.act_insert_text_set, self.act_insert_cell_image,
+                self.act_bullets, self.act_undo, self.act_redo, self.act_find,
+                self.act_zoom_in, self.act_zoom_out, self.act_zoom_reset,
+                self.act_page_width, self.act_fit_width,
+                self.act_export_markdown, self.act_export_docx,
+                self.act_export_note, self.act_batch_export, self.act_preview,
+                self.act_cut, self.act_copy, self.act_paste, self.act_select_all):
+            self.addAction(action)
+        for action in self._tab_actions:
             self.addAction(action)
 
         self.toolbar.addAction(self.act_bold)
@@ -615,269 +632,322 @@ class MainWindow(QMainWindow):
         self.toolbar.addAction(self.act_bullets)
         self.toolbar.addAction(self.act_insert_table)
         self.toolbar.addAction(self.act_insert_image_row)
+        self.toolbar.addAction(self.act_insert_text_set)
+        self.toolbar.addAction(self.act_insert_cell_image)
         self.toolbar.addSeparator()
         self.toolbar.addAction(self.act_undo)
         self.toolbar.addAction(self.act_redo)
-        self.toolbar.addSeparator()
-        self.toolbar.addAction(self.act_find)
-
-    def _build_menus(self) -> None:
-        menu = self.menuBar()
-
-        file_menu = menu.addMenu("文件(&F)")
-        file_menu.addAction(self.act_new_note)
-        file_menu.addAction(self.act_new_group)
-        file_menu.addSeparator()
-        file_menu.addAction(self.act_save)
-        file_menu.addAction(self.act_export_docx)
-        file_menu.addAction(self.act_export_note)
-        file_menu.addSeparator()
-        file_menu.addAction(self.act_open_dir)
-        file_menu.addSeparator()
-        file_menu.addAction(self.act_quit)
-
-        edit_menu = menu.addMenu("编辑(&E)")
-        edit_menu.addAction(self.act_undo)
-        edit_menu.addAction(self.act_redo)
-        edit_menu.addSeparator()
-        edit_menu.addAction(self.act_cut)
-        edit_menu.addAction(self.act_copy)
-        edit_menu.addAction(self.act_paste)
-        edit_menu.addAction(self.act_select_all)
-        edit_menu.addSeparator()
-        edit_menu.addAction(self.act_find)
-
-        format_menu = menu.addMenu("格式(&O)")
-        format_menu.addAction(self.act_bold)
-        format_menu.addAction(self.act_underline)
-        color_menu = format_menu.addMenu("文字颜色")
-        for action in self.color_actions:
-            color_menu.addAction(action)
-        format_menu.addSeparator()
-        format_menu.addAction(self.act_bullets)
-        format_menu.addAction(self.act_clear_format)
-
-        insert_menu = menu.addMenu("插入(&I)")
-        insert_menu.addAction(self.act_insert_image_row)
-        insert_menu.addAction(self.act_insert_text_set)
-        insert_menu.addAction(self.act_insert_table)
-        insert_menu.addAction(self.act_insert_cell_image)
-        insert_menu.addSeparator()
-        insert_menu.addAction(self.act_image_size)
-        insert_menu.addSeparator()
-        table_menu = insert_menu.addMenu("表格操作")
-        table_menu.addAction(self._make_action("上方插入行", lambda: self.editor.table_insert_row(False)))
-        table_menu.addAction(self._make_action("下方插入行", lambda: self.editor.table_insert_row(True)))
-        table_menu.addAction(self._make_action("左侧插入列", lambda: self.editor.table_insert_column(False)))
-        table_menu.addAction(self._make_action("右侧插入列", lambda: self.editor.table_insert_column(True)))
-        table_menu.addSeparator()
-        table_menu.addAction(self._make_action("删除当前行", lambda: self.editor.table_delete_row()))
-        table_menu.addAction(self._make_action("删除当前列", lambda: self.editor.table_delete_column()))
-        table_menu.addAction(self._make_action("删除整个表格", lambda: self.editor.table_delete()))
-
-        view_menu = menu.addMenu("视图(&V)")
-        view_menu.addAction(self.act_zoom_in)
-        view_menu.addAction(self.act_zoom_out)
-        view_menu.addAction(self.act_zoom_reset)
-        view_menu.addSeparator()
-        width_menu = view_menu.addMenu(theme.icon("page-width", COLORS["text_muted"], 18), "页面宽度")
-        for preset in (720, 820, 960, 1140):
-            label = {720: "窄（720 px）", 820: "A4 宽度（820 px，默认）",
-                     960: "宽（960 px）", 1140: "超宽（1140 px）"}[preset]
-            width_menu.addAction(self._make_action(
-                label, lambda value=preset: self.set_page_width(value)))
-        width_menu.addSeparator()
-        width_menu.addAction(self.act_page_width)
-        view_menu.addSeparator()
-        view_menu.addAction(self.act_fit_width)
-        view_menu.addSeparator()
-        view_menu.addAction(self.act_show_groups)
-        view_menu.addAction(self.act_focus_mode)
-        view_menu.addSeparator()
-        view_menu.addAction(self._make_action("在浏览器中预览当前文档", lambda: self.preview_current_note()))
-
-        data_menu = menu.addMenu("数据(&D)")
-        data_menu.addAction(self.act_open_dir)
-        data_menu.addAction(self.act_change_dir)
-        data_menu.addSeparator()
-        data_menu.addAction(self.act_backup_zip)
-        data_menu.addAction(self.act_export_json)
-        data_menu.addAction(self.act_import_json)
-        data_menu.addSeparator()
-        data_menu.addAction(self.act_gc)
-        data_menu.addAction(self.act_stats)
-
-        help_menu = menu.addMenu("帮助(&H)")
-        help_menu.addAction(self.act_help)
-        help_menu.addAction(self.act_migrate_help)
-        help_menu.addSeparator()
-        help_menu.addAction(self.act_about)
 
     def _make_action(self, text: str, slot) -> QAction:
         action = QAction(text, self)
         action.triggered.connect(lambda _checked=False: slot())
         return action
 
-    # ------------------------------------------------------------ 分组/文档
-    def reload_groups(self) -> None:
-        groups = self.db.list_groups()
-        self.sidebar.set_groups(groups, self.db.count_notes(), self.db.count_ungrouped())
-        self.sidebar.select_key(self.current_group_key)
-
-    def reload_notes(self) -> None:
-        query = self.search_edit.text().strip()
-        if query:
-            self.run_search()
+    # ------------------------------------------------------------ 视图 / 标签
+    def show_toast(self, text: str) -> None:
+        if not text:
             return
-        key = self.current_group_key
-        if key == ALL_GROUP or key is None:
-            notes = self.db.list_notes()
-            title = "全部文档"
-        elif key == UNGROUPED:
-            notes = self.db.list_notes(ungrouped=True)
-            title = "未分组"
+        self.toast.setText(text)
+        self.toast.adjustSize()
+        self._position_toast()
+        self.toast.show()
+        self.toast.raise_()
+        self._toast_timer.start()
+
+    def _position_toast(self) -> None:
+        if not hasattr(self, "toast") or self._central is None:
+            return
+        width = min(self.toast.width(), max(160, self._central.width() - 80))
+        self.toast.resize(width, self.toast.heightForWidth(width) or 34)
+        x = max(0, (self._central.width() - self.toast.width()) // 2)
+        y = max(0, self._central.height() - self.toast.height() - 26)
+        self.toast.move(x, y)
+
+    def _refresh_nav_state(self) -> None:
+        if not hasattr(self, "file_btn"):
+            return
+        self.file_btn.setChecked(self._current_view == "library")
+        has_document = (self._current_view == "editor"
+                        and self.current_note_id is not None)
+        self.search_btn.setEnabled(has_document)
+        self.export_btn.setEnabled(has_document)
+        self._update_window_title()
+
+    def _update_window_title(self) -> None:
+        if self._current_view == "editor" and self.current_note_id is not None:
+            title = self.title_edit.text().strip() or "未命名文档"
+            self.setWindowTitle(f"{APP_TITLE} — {title}")
         else:
-            notes = self.db.list_notes(group_id=int(key))
-            title = self.sidebar.current_name()
-        self.note_pane.set_notes([self._decorate(note) for note in notes], title)
+            self.setWindowTitle(f"{APP_TITLE} — 我的文件")
 
-    def _decorate(self, note: dict) -> dict:
-        text = (note.get("content_text") or "").strip()
-        text = re.sub(r"\s+", " ", text)
-        note = dict(note)
-        note["snippet"] = text[:120]
-        note["meta"] = note.get("updated_at") or ""
-        return note
+    def _select_home_tab(self) -> None:
+        self._switching_tabs = True
+        try:
+            self.tabs.setCurrentIndex(0)
+        finally:
+            self._switching_tabs = False
 
-    def _on_group_selected(self, key) -> None:
-        self.current_group_key = key
-        if self.search_edit.text().strip():
-            self.search_edit.clear()
-        self.reload_notes()
-        self.status_msg.setText(f"当前分组：{self.sidebar.current_name()}")
-
-    def _on_group_clicked(self, key) -> None:
-        """点任意分组（含当前分组）→ 从最左侧浮出该分组的文档列表（盖住分组栏）。"""
-        self.current_group_key = key
-        if self.search_edit.text().strip():
-            self._search_timer.stop()
-            self.search_edit.blockSignals(True)
-            self.search_edit.clear()
-            self.search_edit.blockSignals(False)
-            self.reload_notes()
-        self.show_note_list("group")
-
-    # ------------------------------------------------------------ 文档列表浮层
-    def show_note_list(self, mode: str = "group") -> None:
-        self._flyout_mode = mode
-        self._position_note_flyout()
-        self.note_flyout.show()
-        self.note_flyout.raise_()
-        if not self._flyout_filter_installed:
-            app = QApplication.instance()
-            if app is not None:
-                app.installEventFilter(self)
-                self._flyout_filter_installed = True
-
-    def hide_note_list(self) -> None:
-        if self._flyout_filter_installed:
-            app = QApplication.instance()
-            if app is not None:
-                app.removeEventFilter(self)
-            self._flyout_filter_installed = False
-        self.note_flyout.hide()
-
-    def _position_note_flyout(self) -> None:
-        """浮层是「分组栏 → 文档列表」的抽屉：从最左侧浮出，盖住分组栏，不挡正文。"""
-        area = self.splitter.geometry()
-        panel_left = area.x() + NOTE_FLYOUT_GAP
-        available = area.x() + area.width() - panel_left - NOTE_FLYOUT_GAP
-        panel_width = max(200, min(NOTE_FLYOUT_WIDTH, available))
-        panel_top = area.y() + NOTE_FLYOUT_GAP
-        panel_height = max(200, area.height() - NOTE_FLYOUT_GAP * 2)
-        shadow = self.note_flyout.SHADOW
-        self.note_flyout.setGeometry(
-            panel_left - shadow,
-            panel_top - shadow,
-            panel_width + shadow * 2,
-            panel_height + shadow * 2,
-        )
-
-    def _on_splitter_moved(self) -> None:
-        self._update_page_width()
-        if self.note_flyout.isVisible():
-            self._position_note_flyout()
-
-    @staticmethod
-    def _is_inside(widget, container) -> bool:
-        while widget is not None:
-            if widget is container:
-                return True
-            widget = widget.parentWidget()
-        return False
-
-    def _on_group_context_menu(self, pos) -> None:
-        item = self.sidebar.list.itemAt(pos)
-        menu = QMenu(self)
-        if item is not None:
-            key = item.data(Qt.UserRole)
-            if key not in (ALL_GROUP, UNGROUPED):
-                menu.addAction(self._make_action("在此分组新建文档", lambda: self.new_note(int(key))))
-                menu.addAction(self._make_action("重命名分组…", lambda: self.rename_group(int(key))))
-                menu.addAction(self._make_action("删除分组", lambda: self.delete_group(int(key))))
-                menu.addSeparator()
-        menu.addAction(self._make_action("新建分组…", lambda: self.new_group()))
-        menu.exec(self.sidebar.list.viewport().mapToGlobal(pos))
-
-    def _on_note_context_menu(self, note_id: int, global_pos) -> None:
-        note = self.db.get_note(note_id)
-        if not note:
+    def _select_note_tab(self, note_id: int) -> None:
+        index = self._find_tab(note_id)
+        if index < 0:
             return
-        menu = QMenu(self)
-        menu.addAction(self._make_action("打开", lambda: self.open_note(note_id)))
-        menu.addAction(self._make_action("重命名…", lambda: self.rename_note(note_id)))
-        move_menu = menu.addMenu("移动到分组")
-        move_menu.addAction(self._make_action("未分组", lambda: self.move_note(note_id, None)))
-        for group in self.db.list_groups():
-            move_menu.addAction(
-                self._make_action(group["name"], lambda gid=group["id"]: self.move_note(note_id, gid))
-            )
-        menu.addSeparator()
-        menu.addAction(self._icon_action(
-            "word", "导出为 Word（.docx）…", lambda: self.export_note_docx(note_id)))
-        menu.addAction(self._icon_action(
-            "file-html", "导出为 HTML…", lambda: self.export_note_html(note_id)))
-        menu.addSeparator()
-        menu.addAction(self._icon_action("trash", "删除文档", lambda: self.delete_note(note_id)))
-        menu.exec(global_pos)
+        self._switching_tabs = True
+        try:
+            self.tabs.setCurrentIndex(index)
+        finally:
+            self._switching_tabs = False
 
-    def _open_initial_note(self) -> None:
+    def _find_tab(self, note_id: int) -> int:
+        for index in range(1, self.tabs.count()):
+            try:
+                value = int(self.tabs.tabData(index))
+            except (TypeError, ValueError):
+                continue
+            if value == int(note_id):
+                return index
+        return -1
+
+    def _attach_tab_close(self, index: int, note_id: int) -> None:
+        button = QToolButton(self.tabs)
+        button.setObjectName("TabClose")
+        button.setIcon(theme.icon("close", COLORS["text_faint"], 12))
+        button.setIconSize(QSize(12, 12))
+        button.setFixedSize(18, 18)
+        button.setCursor(Qt.PointingHandCursor)
+        button.clicked.connect(lambda _checked=False, nid=note_id: self.close_note_tab(nid))
+        self.tabs.setTabButton(index, QTabBar.RightSide, button)
+
+    def _add_note_tab(self, note_id: int, title: str) -> int:
+        existing = self._find_tab(note_id)
+        if existing >= 0:
+            self.tabs.setTabText(existing, title or "未命名文档")
+            return existing
+        index = self.tabs.addTab(title or "未命名文档")
+        self.tabs.setTabData(index, int(note_id))
+        self._attach_tab_close(index, int(note_id))
+        return index
+
+    def _sync_tab_title(self, note_id: int, title: str) -> None:
+        index = self._find_tab(note_id)
+        if index >= 0:
+            self.tabs.setTabText(index, title or "未命名文档")
+
+    def _on_tab_changed(self, index: int) -> None:
+        if self._switching_tabs:
+            return
+        if index <= 0:
+            self.show_home()
+            return
+        try:
+            note_id = int(self.tabs.tabData(index))
+        except (TypeError, ValueError):
+            return
+        self.open_note(note_id, from_tab=True)
+
+    def _on_tab_clicked(self, index: int) -> None:
+        if index == 0 and self._current_view == "library" and self.library.mode == "folder":
+            self.show_home()
+
+    def activate_tab(self, index: int) -> None:
+        if self.tabs.count() == 0:
+            return
+        index = max(0, min(index, self.tabs.count() - 1))
+        self.tabs.setCurrentIndex(index)
+        if index == 0:
+            self.show_home()
+
+    def cycle_tab(self, delta: int) -> None:
+        count = self.tabs.count()
+        if count <= 1:
+            return
+        index = (self.tabs.currentIndex() + delta) % count
+        self.tabs.setCurrentIndex(index)
+        if index == 0:
+            self.show_home()
+
+    def _remember_tab_state(self) -> None:
+        if self.current_note_id is None:
+            return
+        try:
+            cursor_pos = self.editor.textCursor().position()
+            scroll = self.editor.verticalScrollBar().value()
+        except RuntimeError:
+            return
+        self._tab_state[int(self.current_note_id)] = (int(cursor_pos), int(scroll))
+
+    def _restore_tab_state(self, note_id: int) -> None:
+        state = self._tab_state.get(int(note_id))
+        if not state:
+            return
+        position, scroll = state
+        limit = max(0, self.editor.document().characterCount() - 1)
+        cursor = self.editor.textCursor()
+        cursor.setPosition(max(0, min(position, limit)))
+        self.editor.setTextCursor(cursor)
+        self.editor.verticalScrollBar().setValue(scroll)
+        QTimer.singleShot(0, lambda nid=note_id, value=scroll:
+                          self._apply_tab_scroll(nid, value))
+
+    def _apply_tab_scroll(self, note_id: int, value: int) -> None:
+        if self.current_note_id == note_id and self._current_view == "editor":
+            self.editor.verticalScrollBar().setValue(value)
+
+    def _clear_editor(self) -> None:
+        self.current_note_id = None
+        self._loading = True
+        try:
+            self.title_edit.clear()
+            self.editor.load_note(None, "")
+        finally:
+            self._loading = False
+        self._dirty = False
+        self._refresh_nav_state()
+
+    def _remove_tab_widget(self, index: int) -> None:
+        button = self.tabs.tabButton(index, QTabBar.RightSide)
+        if button is not None:
+            button.deleteLater()
+        self.tabs.blockSignals(True)
+        self.tabs.removeTab(index)
+        self.tabs.blockSignals(False)
+
+    def close_current_tab(self) -> None:
+        index = self.tabs.currentIndex()
+        if index <= 0:
+            self.show_toast("当前没有可关闭的文档标签")
+            return
+        try:
+            note_id = int(self.tabs.tabData(index))
+        except (TypeError, ValueError):
+            return
+        self.close_note_tab(note_id)
+
+    def close_note_tab(self, note_id: int, save: bool = True) -> None:
+        index = self._find_tab(note_id)
+        if index < 0:
+            return
+        was_home = self.tabs.currentIndex() == 0
+        is_current = self.current_note_id == int(note_id)
+        if is_current and save:
+            if self.editor.active_row_id() is not None:
+                self.editor.finish_row_edit()
+            self._remember_tab_state()
+            self.save_current()
+        self._remove_tab_widget(index)
+        if is_current:
+            self._clear_editor()
+            if was_home:
+                if self.tabs.count():
+                    self.tabs.blockSignals(True)
+                    self.tabs.setCurrentIndex(0)
+                    self.tabs.blockSignals(False)
+                self.show_home()
+            elif self.tabs.count() > 1:
+                target = min(index, self.tabs.count() - 1)
+                self.tabs.blockSignals(True)
+                self.tabs.setCurrentIndex(target)
+                self.tabs.blockSignals(False)
+                self._on_tab_changed(target)
+            else:
+                if self.tabs.count():
+                    self.tabs.blockSignals(True)
+                    self.tabs.setCurrentIndex(0)
+                    self.tabs.blockSignals(False)
+                self.show_home()
+        if self.tabs.count() == 1:
+            self._select_home_tab()
+        self._refresh_nav_state()
+
+    # ------------------------------------------------------------ 会话恢复
+    @staticmethod
+    def _bool_setting(value, default: bool = True) -> bool:
+        if value is None:
+            return default
+        return str(value).lower() not in ("false", "0", "no", "")
+
+    def _initial_note_id(self) -> Optional[int]:
         last = self.settings.value("last_note_id")
-        note_id: Optional[int] = None
         if last is not None:
             try:
                 candidate = int(last)
                 if self.db.get_note(candidate):
-                    note_id = candidate
+                    return candidate
             except (TypeError, ValueError):
-                note_id = None
-        if note_id is None:
-            notes = self.db.list_notes()
-            note_id = notes[0]["id"] if notes else None
-        if note_id is None:
-            note_id = self.db.create_note(None, title="我的第一篇笔记")
-            self.reload_groups()
-            self.reload_notes()
-        self.open_note(note_id, force=True)
+                pass
+        notes = self.db.list_notes()
+        if notes:
+            return int(notes[0]["id"])
+        return None
 
-    def open_note(self, note_id: int, force: bool = False) -> None:
+    def _restore_session(self) -> None:
+        restore = self._bool_setting(self.settings.value("restore_tabs", True), True)
+        tab_ids: list[int] = []
+        if restore:
+            raw = self.settings.value("open_tabs", "")
+            try:
+                parsed = json.loads(raw) if isinstance(raw, str) and raw else raw
+                if isinstance(parsed, list):
+                    for value in parsed[:20]:
+                        note_id = int(value)
+                        if self.db.get_note(note_id) and note_id not in tab_ids:
+                            tab_ids.append(note_id)
+            except (TypeError, ValueError, json.JSONDecodeError):
+                tab_ids = []
+        for note_id in tab_ids:
+            note = self.db.get_note(note_id)
+            if note:
+                self._add_note_tab(note_id, note["title"])
+        active_id = 0
+        if restore:
+            try:
+                active_id = int(self.settings.value("active_note_id", 0) or 0)
+            except (TypeError, ValueError):
+                active_id = 0
+        if tab_ids and active_id == 0:
+            self.tabs.blockSignals(True)
+            self.tabs.setCurrentIndex(0)
+            self.tabs.blockSignals(False)
+            self._current_view = "home"
+            self.stack.setCurrentWidget(self.library)
+            self.library.show_overview()
+            self._refresh_nav_state()
+        elif tab_ids:
+            if active_id not in tab_ids:
+                active_id = tab_ids[0]
+            self.open_note(active_id, force=True)
+        else:
+            note_id = self._initial_note_id()
+            if note_id is not None:
+                self.open_note(note_id, force=True)
+            else:
+                self.show_home()
+        self.library.refresh()
+        QTimer.singleShot(0, self._ensure_readable_zoom)
+
+    # ------------------------------------------------------------ 打开 / 保存
+    def open_note(self, note_id: int, force: bool = False,
+                  from_tab: bool = False) -> None:
+        try:
+            note_id = int(note_id)
+        except (TypeError, ValueError):
+            return
         if note_id == self.current_note_id and not force:
+            self._select_note_tab(note_id)
+            if self._current_view != "editor":
+                self.stack.setCurrentWidget(self.editor_pane)
+                self._current_view = "editor"
+                self._restore_tab_state(note_id)
+            self._refresh_nav_state()
+            self.update_status()
             return
         if self.editor.active_row_id() is not None:
             self.editor.finish_row_edit()
+        self._remember_tab_state()
         self.save_current()
         note = self.db.get_note(note_id)
         if note is None:
+            self.close_note_tab(note_id, save=False)
+            self.show_toast("这个文档已经不存在")
             return
         self._loading = True
         try:
@@ -887,130 +957,183 @@ class MainWindow(QMainWindow):
             self._dirty = False
         finally:
             self._loading = False
+        self._add_note_tab(note_id, note["title"])
+        self._select_note_tab(note_id)
+        self.stack.setCurrentWidget(self.editor_pane)
+        self._current_view = "editor"
+        self._restore_tab_state(note_id)
         self._sync_format_actions()
         self.settings.setValue("last_note_id", note_id)
-        self.note_pane.select_note(note_id)
-        self.setWindowTitle(f"{APP_TITLE} — {note['title']}")
-        self._show_editor(True)
+        self._refresh_nav_state()
         self.update_status()
-        self.status_saved.setText("已打开")
 
     def _show_editor(self, visible: bool) -> None:
-        self.page_card.setVisible(visible)
-        self.placeholder.setVisible(not visible)
-        self.toolbar.setVisible(visible)
+        if visible:
+            self.stack.setCurrentWidget(self.editor_pane)
+            self._current_view = "editor"
+        else:
+            self.stack.setCurrentWidget(self.library)
+            self._current_view = "library"
+        self._refresh_nav_state()
+
+    def show_home(self) -> None:
+        if self.editor.active_row_id() is not None:
+            self.editor.finish_row_edit()
+        self._remember_tab_state()
+        self.save_current()
+        self._select_home_tab()
+        self._current_view = "home"
+        self.stack.setCurrentWidget(self.library)
+        self.library.show_overview()
+        self._refresh_nav_state()
+        self.update_status()
+
+    def show_current_files(self) -> None:
+        if self.editor.active_row_id() is not None:
+            self.editor.finish_row_edit()
+        folder_id = None
+        if self._current_view == "editor" and self.current_note_id is not None:
+            note = self.db.get_note(self.current_note_id)
+            if note is not None:
+                folder_id = note["group_id"]
+        elif self._current_view == "library":
+            folder_id = self.library.current_folder_id()
+        self._remember_tab_state()
+        self.save_current()
+        self._select_home_tab()
+        self._current_view = "library"
+        self.stack.setCurrentWidget(self.library)
+        self.library.show_folder(folder_id, show_tree=True)
+        self._refresh_nav_state()
+        self.update_status()
+
+    def find_current_document(self) -> None:
+        if self._current_view != "editor" or self.current_note_id is None:
+            self.show_home()
+            self.library.focus_search()
+            return
+        index = self._find_tab(self.current_note_id)
+        if index < 0:
+            self.show_toast("请先打开一篇文档")
+            return
+        self._select_note_tab(self.current_note_id)
+        self.stack.setCurrentWidget(self.editor_pane)
+        self._current_view = "editor"
+        self._refresh_nav_state()
+        QTimer.singleShot(0, self.find_bar.activate)
 
     def save_current(self, manual: bool = False) -> None:
         if self._loading or self.current_note_id is None:
             return
         note_id = self.current_note_id
-        # 页内编辑图片行时，说明 / 位置可能还在 160ms 的防抖里；保存前先落库
         self.editor.flush_row_edit_changes()
         title = self.title_edit.text().strip() or "未命名文档"
         html = self.editor.to_canonical_html()
         text = self.editor.toPlainText()
         self.db.update_note(note_id, title, html, text)
         self._dirty = False
-        self.setWindowTitle(f"{APP_TITLE} — {title}")
-        stamp = datetime.now().strftime("%H:%M:%S")
-        self.status_saved.setText(f"已保存 {stamp}")
+        self._sync_tab_title(note_id, title)
+        self._update_window_title()
+        self.settings.setValue("last_note_id", note_id)
         if manual:
-            self.status_msg.setText(f"已保存：{title}")
-        note = self.db.get_note(note_id)
-        if note is not None:
-            self.note_pane.update_note(note_id, self._decorate(note))
-        self.update_status()
+            self.show_toast("已保存")
 
     def _on_text_changed(self) -> None:
         if self._loading:
             return
         self._dirty = True
-        self.status_saved.setText("编辑中…")
         self._autosave_timer.start()
 
     def _on_meta_changed(self, _text: str) -> None:
         if self._loading:
             return
         self._dirty = True
-        self.status_saved.setText("编辑中…")
         self._autosave_timer.start()
+        if self.current_note_id is not None:
+            title = self.title_edit.text().strip() or "未命名文档"
+            self._sync_tab_title(self.current_note_id, title)
+            self._update_window_title()
 
-    def new_note(self, group_id: Optional[int] = None) -> None:
+    # ------------------------------------------------------------ 新建 / 文件夹
+    def _default_folder(self) -> Optional[int]:
+        if self._current_view == "library" and self.library.mode == "folder":
+            return self.library.current_folder_id()
+        if self._current_view == "editor" and self.current_note_id is not None:
+            note = self.db.get_note(self.current_note_id)
+            if note is not None:
+                return note["group_id"]
+        return None
+
+    def new_note(self, folder_id=_DEFAULT_CONTEXT) -> None:
+        if folder_id is _DEFAULT_CONTEXT:
+            folder_id = self._default_folder()
+        if folder_id is not None and not self.db.get_folder(int(folder_id)):
+            folder_id = None
         if self.editor.active_row_id() is not None:
             self.editor.finish_row_edit()
         self.save_current()
-        if group_id is None:
-            key = self.current_group_key
-            if key not in (ALL_GROUP, UNGROUPED, None):
-                group_id = int(key)
-            elif self.current_note_id is not None:
-                note = self.db.get_note(self.current_note_id)
-                if note:
-                    group_id = note["group_id"]
-        note_id = self.db.create_note(group_id, title="未命名文档")
-        self.current_note_id = None
-        if self.search_edit.text().strip():
-            self.search_edit.clear()
-        self.hide_note_list()
-        self.reload_groups()
-        self.reload_notes()
-        self.note_pane.select_note(note_id)
+        note_id = self.db.create_note(folder_id, title="未命名文档")
         self.open_note(note_id, force=True)
         self.title_edit.setFocus()
         self.title_edit.selectAll()
-        self.status_msg.setText("已新建文档，请填写标题。")
+        self.library.refresh()
+        self.show_toast("已新建文档")
 
-    def new_group(self) -> None:
-        dialog = GroupNameDialog(self, "新建分组")
+    def new_group(self, parent_id=_DEFAULT_CONTEXT) -> None:
+        if parent_id is _DEFAULT_CONTEXT:
+            parent_id = self._default_folder()
+        title = "新建大文件夹" if parent_id is None else "新建子文件夹"
+        dialog = GroupNameDialog(self, title)
         while dialog.exec() == QDialog.Accepted:
             try:
-                group_id = self.db.create_group(dialog.name())
+                folder_id = self.db.create_group(dialog.name(), parent_id)
             except DuplicateNameError as exc:
-                QMessageBox.warning(self, "新建分组", str(exc))
+                QMessageBox.warning(self, title, str(exc))
                 dialog.edit.selectAll()
                 dialog.edit.setFocus()
                 continue
-            self.current_group_key = group_id
-            self.reload_groups()
-            self.reload_notes()
-            self.status_msg.setText(f"已创建分组：{dialog.name()}")
+            self.library.refresh()
+            self.show_toast(f"已新建文件夹：{dialog.name()}")
             return
 
-    def rename_group(self, group_id: int) -> None:
-        group = self.db.get_group(group_id)
-        if not group:
+    def rename_group(self, folder_id: int) -> None:
+        folder = self.db.get_folder(folder_id)
+        if not folder:
             return
-        dialog = GroupNameDialog(self, "重命名分组", group["name"])
+        dialog = GroupNameDialog(self, "重命名文件夹", folder["name"])
         while dialog.exec() == QDialog.Accepted:
             try:
-                self.db.rename_group(group_id, dialog.name())
+                self.db.rename_group(folder_id, dialog.name())
             except DuplicateNameError as exc:
-                QMessageBox.warning(self, "重命名分组", str(exc))
+                QMessageBox.warning(self, "重命名文件夹", str(exc))
                 dialog.edit.selectAll()
                 dialog.edit.setFocus()
                 continue
-            self.reload_groups()
-            self.reload_notes()
-            self.status_msg.setText(f"分组已重命名为：{dialog.name()}")
+            self.library.refresh()
+            self._update_window_title()
+            self.show_toast("文件夹已重命名")
             return
 
-    def delete_group(self, group_id: int) -> None:
-        group = self.db.get_group(group_id)
-        if not group:
+    def delete_group(self, folder_id: int) -> None:
+        folder = self.db.get_folder(folder_id)
+        if not folder:
             return
         answer = QMessageBox.question(
-            self, "删除分组",
-            f"确定删除分组“{group['name']}”吗？\n组内文档不会被删除，会移动到“未分组”。",
+            self, "删除文件夹",
+            f"确定删除文件夹“{folder['name']}”吗？\n"
+            "里面的文档和子文件夹不会删除，会移动到上一级。",
             QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
         )
         if answer != QMessageBox.Yes:
             return
-        self.db.delete_group(group_id)
-        if self.current_group_key == group_id:
-            self.current_group_key = ALL_GROUP
-        self.reload_groups()
-        self.reload_notes()
-        self.status_msg.setText(f"已删除分组：{group['name']}")
+        current_folder = self.library.current_folder_id()
+        self.db.delete_group(folder_id)
+        if self.library.mode == "folder" and current_folder == folder_id:
+            self.library.show_folder(folder.get("parent_id"), show_tree=True)
+        else:
+            self.library.refresh()
+        self._update_window_title()
+        self.show_toast("文件夹已删除，里面的内容已移到上一级")
 
     def rename_note(self, note_id: int) -> None:
         note = self.db.get_note(note_id)
@@ -1024,10 +1147,10 @@ class MainWindow(QMainWindow):
         self.db.update_note(note_id, title, note["content_html"], note["content_text"])
         if note_id == self.current_note_id:
             self.title_edit.setText(title)
-            self.setWindowTitle(f"{APP_TITLE} — {title}")
-        self.reload_notes()
-        self.note_pane.select_note(note_id)
-        self.status_msg.setText(f"已重命名为：{title}")
+            self._sync_tab_title(note_id, title)
+            self._update_window_title()
+        self.library.refresh()
+        self.show_toast("文档已重命名")
 
     def delete_note(self, note_id: int) -> None:
         note = self.db.get_note(note_id)
@@ -1041,56 +1164,174 @@ class MainWindow(QMainWindow):
             return
         if self.editor.active_row_id() is not None:
             self.editor.finish_row_edit()
+        if self._find_tab(note_id) >= 0:
+            self.close_note_tab(note_id, save=False)
         self.db.delete_note(note_id)
-        if note_id == self.current_note_id:
-            self.current_note_id = None
-            self._loading = True
-            try:
-                self.title_edit.clear()
-                self.editor.load_note(None, "")
-            finally:
-                self._loading = False
-            self._show_editor(False)
-        self.reload_groups()
-        self.reload_notes()
-        if self.current_note_id is None:
-            self._open_initial_note()
-        self.status_msg.setText(f"已删除文档：{note['title']}")
+        self.library.refresh()
+        self.show_toast(f"已删除文档：{note['title']}")
 
-    def move_note(self, note_id: int, group_id: Optional[int]) -> None:
-        self.db.move_note(note_id, group_id)
-        self.reload_groups()
-        self.reload_notes()
-        self.note_pane.select_note(note_id)
-        self.status_msg.setText("已移动文档。")
-
-    # ------------------------------------------------------------ 搜索
-    def run_search(self) -> None:
-        text = self.search_edit.text().strip()
-        if not text:
-            self.reload_notes()
-            if self._flyout_mode == "search" and self.note_flyout.isVisible():
-                self.hide_note_list()
+    def move_note(self, note_id: int, folder_id: Optional[int]) -> None:
+        note = self.db.get_note(note_id)
+        if not note or note["group_id"] == folder_id:
             return
-        results = self.db.search(text)
-        decorated = [self._decorate(row) for row in results]
-        for row, source in zip(decorated, results):
-            row["snippet"] = source.get("snippet") or row.get("snippet", "")
-        self.note_pane.set_notes(decorated, f"搜索：{text}", searching=True, search_text=text)
-        self.show_note_list("search")
-        self.status_msg.setText(f"搜索“{text}”，找到 {len(results)} 篇文档")
-        if self.current_note_id is not None:
-            self.note_pane.select_note(self.current_note_id)
+        try:
+            self.db.move_note(note_id, folder_id)
+        except FolderMoveError as exc:
+            QMessageBox.warning(self, "移动文档", str(exc))
+            return
+        self.library.refresh()
+        self.show_toast("文档已移动")
 
-    def clear_search(self) -> None:
-        self._search_timer.stop()
-        self.search_edit.blockSignals(True)
-        self.search_edit.clear()
-        self.search_edit.blockSignals(False)
-        self.reload_notes()
-        if self.note_flyout.isVisible():
-            self._flyout_mode = "group"
-            self.show_note_list("group")
+    def move_folder(self, folder_id: int, parent_id: Optional[int]) -> None:
+        folder = self.db.get_folder(folder_id)
+        if not folder or folder.get("parent_id") == parent_id:
+            return
+        try:
+            self.db.move_folder(folder_id, parent_id)
+        except (FolderMoveError, DuplicateNameError) as exc:
+            QMessageBox.warning(self, "移动文件夹", str(exc))
+            return
+        self.library.refresh()
+        self.show_toast("文件夹已移动")
+
+    def _pick_move_target(self, note_id: Optional[int] = None,
+                          folder_id: Optional[int] = None) -> None:
+        if note_id is not None:
+            note = self.db.get_note(note_id)
+            if not note:
+                return
+            current = note["group_id"]
+            dialog = FolderPickerDialog(self.db, "移动文档", current, parent=self)
+            if dialog.exec() != QDialog.Accepted:
+                return
+            target = dialog.selected_folder_id()
+            if target != current:
+                self.move_note(note_id, target)
+            return
+        if folder_id is not None:
+            folder = self.db.get_folder(folder_id)
+            if not folder:
+                return
+            current = folder.get("parent_id")
+            dialog = FolderPickerDialog(
+                self.db, "移动文件夹", current, exclude_folder_id=folder_id, parent=self)
+            if dialog.exec() != QDialog.Accepted:
+                return
+            target = dialog.selected_folder_id()
+            if target != current:
+                self.move_folder(folder_id, target)
+
+    def _on_item_dropped(self, kind: str, item_id, target_id) -> None:
+        try:
+            target_id = int(target_id) if target_id is not None else None
+        except (TypeError, ValueError):
+            target_id = None
+        if kind == "note":
+            self.move_note(int(item_id), target_id)
+        elif kind == "folder":
+            self.move_folder(int(item_id), target_id)
+
+    def _on_note_context_menu(self, note_id: int, global_pos) -> None:
+        note = self.db.get_note(note_id)
+        if not note:
+            return
+        menu = QMenu(self)
+        menu.addAction(self._make_action("打开", lambda: self.open_note(note_id)))
+        menu.addAction(self._make_action(
+            "在文件夹中显示", lambda: self._show_folder_for_note(note)))
+        menu.addAction(self._make_action("重命名…", lambda: self.rename_note(note_id)))
+        menu.addAction(self._make_action(
+            "移动到文件夹…", lambda: self._pick_move_target(note_id=note_id)))
+        export_menu = menu.addMenu(theme.icon("export", COLORS["text_muted"], 16), "导出")
+        export_menu.addAction(self._make_action(
+            "Markdown（.md）…", lambda: self.export_note_markdown(note_id)))
+        export_menu.addAction(self._make_action(
+            "Word（.docx）…", lambda: self.export_note_docx(note_id)))
+        export_menu.addAction(self._make_action(
+            "HTML（.html）…", lambda: self.export_note_html(note_id)))
+        menu.addSeparator()
+        menu.addAction(self._icon_action(
+            "trash", "删除文档", lambda: self.delete_note(note_id)))
+        menu.exec(global_pos)
+
+    def _show_folder_for_note(self, note: dict) -> None:
+        self._remember_tab_state()
+        self.save_current()
+        self._select_home_tab()
+        self._current_view = "library"
+        self.stack.setCurrentWidget(self.library)
+        self.library.show_folder(note.get("group_id"), show_tree=True)
+        self._refresh_nav_state()
+
+    def _on_folder_context_menu(self, folder_id, global_pos) -> None:
+        folder = self.db.get_folder(folder_id) if folder_id is not None else None
+        menu = QMenu(self)
+        if folder is not None:
+            menu.addAction(self._make_action(
+                "打开文件夹", lambda: self.library.show_folder(int(folder["id"]), True)))
+            menu.addAction(self._make_action(
+                "在这里新建文档", lambda: self.new_note(int(folder["id"]))))
+            menu.addAction(self._make_action(
+                "新建子文件夹…", lambda: self.new_group(int(folder["id"]))))
+            menu.addSeparator()
+            menu.addAction(self._make_action(
+                "重命名…", lambda: self.rename_group(int(folder["id"]))))
+            menu.addAction(self._make_action(
+                "移动到文件夹…", lambda: self._pick_move_target(
+                    folder_id=int(folder["id"]))))
+            menu.addSeparator()
+            menu.addAction(self._icon_action(
+                "trash", "删除文件夹", lambda: self.delete_group(int(folder["id"]))))
+        else:
+            menu.addAction(self._make_action(
+                "新建文档", lambda: self.new_note(None)))
+            menu.addAction(self._make_action(
+                "新建大文件夹…", lambda: self.new_group(None)))
+            menu.addSeparator()
+            menu.addAction(self._make_action(
+                "批量导出全部文件…", lambda: self.batch_export(None)))
+        menu.exec(global_pos)
+
+    # ------------------------------------------------------------ 侧栏入口
+    def show_export_menu(self) -> None:
+        if self._current_view != "editor" or self.current_note_id is None:
+            self.show_toast("请先打开一篇文档")
+            return
+        menu = QMenu(self)
+        menu.addAction(self.act_export_markdown)
+        menu.addAction(self.act_export_docx)
+        menu.addAction(self.act_export_note)
+        menu.addSeparator()
+        menu.addAction(self.act_batch_export)
+        point = self.export_btn.mapToGlobal(QPoint(0, self.export_btn.height()))
+        menu.exec(point)
+
+    def show_shortcuts(self) -> None:
+        ShortcutsDialog(self).exec()
+
+    def show_settings(self) -> None:
+        if self._settings_dialog is not None:
+            self._settings_dialog.raise_()
+            self._settings_dialog.activateWindow()
+            return
+        dialog = SettingsDialog(
+            self.settings, self.data_dir, APP_VERSION,
+            self.editor.page_width(), self.editor.fit_to_window(), self)
+        dialog.pageWidthChanged.connect(self.set_page_width)
+        dialog.fitWidthChanged.connect(self.set_fit_width)
+        dialog.openDataDirRequested.connect(self.open_data_dir)
+        dialog.changeDataDirRequested.connect(self.change_data_dir)
+        dialog.backupRequested.connect(self.backup_zip)
+        dialog.exportAllRequested.connect(self.export_json)
+        dialog.importRequested.connect(self.import_json)
+        dialog.cleanupRequested.connect(self.cleanup_images)
+        dialog.statsRequested.connect(self.show_stats)
+        dialog.customPageWidthRequested.connect(self.choose_page_width)
+        self._settings_dialog = dialog
+        try:
+            dialog.exec()
+        finally:
+            self._settings_dialog = None
 
     # ------------------------------------------------------------ 编辑功能
     def _toggle_bold(self, _checked: bool) -> None:
@@ -1208,11 +1449,7 @@ class MainWindow(QMainWindow):
         self.save_current()
 
     def _on_row_editing_changed(self, active: bool) -> None:
-        if active:
-            self.status_msg.setText(
-                "编辑图片行：拖左侧上/下条调高度；拖图/缩放不改行高；右键图片查看/编辑说明；点击画布外或按 Esc 完成")
-        else:
-            self.update_status()
+        self._update_window_title()
 
     @staticmethod
     def row_double_click_kind(row: dict, x: float, y: float) -> tuple[str, int]:
@@ -1275,7 +1512,7 @@ class MainWindow(QMainWindow):
         if inserted:
             self.editor.setFocus()
             self._on_text_changed()
-            self.status_msg.setText(f"已在单元格插入 {inserted} 张图片（按单元格宽度自适应）。")
+            self.show_toast(f"已在单元格插入 {inserted} 张图片")
         else:
             QMessageBox.warning(self, "插入图片", "图片读取失败，请确认文件格式。")
 
@@ -1310,7 +1547,7 @@ class MainWindow(QMainWindow):
         if ok:
             self._on_text_changed()
             new_width, new_height = self.editor.image_current_size(position)
-            self.status_msg.setText(f"图片尺寸已设为 {new_width} × {new_height} 像素")
+            self.show_toast(f"图片尺寸已设为 {new_width} × {new_height} 像素")
 
     # ------------------------------------------------------------ 缩放/页宽
     def zoom_by(self, factor: float) -> None:
@@ -1361,8 +1598,6 @@ class MainWindow(QMainWindow):
         overlay.setGeometry(pos.x(), pos.y(), card.width(), card.height())
         overlay.show()
         overlay.raise_()
-        if self.note_flyout.isVisible():
-            self.note_flyout.raise_()
         if self._scale_timer is None:
             timer = QTimer(self)
             timer.setSingleShot(True)
@@ -1415,71 +1650,17 @@ class MainWindow(QMainWindow):
         self.editor.set_fit_to_window(bool(enabled))
         self.update_zoom_status()
         self._update_page_width()
-        self.status_msg.setText(
-            "页面宽度已改为随窗口自适应" if enabled else "页面宽度已固定（窗口不够宽时可横向滚动）")
-
-    # ------------------------------------------------------------ 分组栏显隐
-    def set_sidebar_visible(self, visible: bool) -> None:
-        """显示 / 隐藏分组栏（专注模式）。
-
-        显隐只改变“窗口里少了一栏”，编辑区的宽度用窗口宽度补偿回来，
-        所以字号、换行位置都不会变。
-        """
-        visible = bool(visible)
-        panes_before = self._sidebar_width()
-        self.sidebar.setVisible(visible)
-        self.act_show_groups.setChecked(visible)
-        self.act_focus_mode.setChecked(not visible)
-        self.settings.setValue("show_groups", visible)
-        if not visible:
-            self.hide_note_list()
-            self.title_label.setVisible(False)
-            self.logo_label.setVisible(False)
-            # 先降最小宽度，再按“少了一栏”的差值缩窗口
-            QTimer.singleShot(0, self._apply_min_width)
-            QTimer.singleShot(0, lambda: self._compensate_sidebar(panes_before))
-        else:
-            # 先补回分组栏宽度，再抬高最小宽度，避免窗口先被最小宽度撑大、
-            # 再补偿一次导致编辑区跳宽
-            QTimer.singleShot(0, lambda: self._compensate_sidebar(panes_before))
-            QTimer.singleShot(0, self._apply_min_width)
-            QTimer.singleShot(0, self._sync_header_decorations)
-        self.update_zoom_status()
-
-    def _sync_header_decorations(self) -> None:
-        """分组栏隐藏时收起标题与 logo，给搜索/模式/导出/新建让出宽度。"""
-        show = self.sidebar.isVisible()
-        self.title_label.setVisible(show)
-        self.logo_label.setVisible(show)
-
-    def _compensate_sidebar(self, panes_before: int) -> None:
-        """分组栏显隐后用窗口宽度补偿，让编辑区宽度不变（排版/字号都不变）。"""
-        if self.isMaximized() or self.isFullScreen():
-            self._update_page_width()
-            if self.note_flyout.isVisible():
-                self._position_note_flyout()
-            return
-        delta = self._sidebar_width() - panes_before
-        geo = self.geometry()
-        target = max(self.minimumWidth(), geo.width() + delta)
-        screen = self.screen() or QApplication.primaryScreen()
-        if screen is not None:
-            target = min(target, screen.availableGeometry().width() - 30)
-        if target != geo.width():
-            self._syncing_zoom = True
-            try:
-                self.setGeometry(geo.x(), geo.y(), target, geo.height())
-            finally:
-                self._syncing_zoom = False
-        self._update_page_width()
-        if self.note_flyout.isVisible():
-            self._position_note_flyout()
+        self.show_toast("页面宽度已随窗口自适应" if enabled else "页面宽度已固定")
 
     def _ensure_readable_zoom(self) -> None:
-        """刚打开时若窗口太窄导致字号偏小，就把窗口撑到 100% 所需的宽度。"""
+        """启动时若窗口太窄导致字号偏小，就把窗口撑到 100% 所需的宽度。
+
+        窗口本身已经足够宽时只保留用户上次的窗口宽度，不再为了“刚好 100%”把窗口缩窄；
+        新界面的大文件夹总览需要完整的横向空间。
+        """
         if self.isMaximized() or self.isFullScreen():
             return
-        if 0.95 <= self._zoom_for_width(self.width()) <= 1.05:
+        if self._zoom_for_width(self.width()) >= 0.95:
             return
         target = self._target_window_width_for_zoom(1.0)
         screen = self.screen() or QApplication.primaryScreen()
@@ -1497,14 +1678,9 @@ class MainWindow(QMainWindow):
         self.update_zoom_status()
         self._update_page_width()
 
-    def toggle_focus_mode(self) -> None:
-        self.set_sidebar_visible(not self.sidebar.isVisible())
-
-    def set_focus_mode(self, enabled: bool) -> None:
-        self.set_sidebar_visible(not enabled)
-
     def choose_page_width(self) -> None:
-        dialog = PageWidthDialog(self.editor.page_width(), self)
+        dialog = PageWidthDialog(self.editor.page_width(),
+                                 self._settings_dialog or self)
         if dialog.exec() == QDialog.Accepted:
             self.editor.set_page_width(dialog.value())
 
@@ -1539,41 +1715,22 @@ class MainWindow(QMainWindow):
 
     def _on_image_selection_changed(self, selected: bool) -> None:
         if selected:
-            self.status_msg.setText("已选中图片：拖动四角控制点缩放，或右键选择“图片尺寸…”精确设置")
+            self.show_toast("已选中图片：可拖动四角缩放，或右键精确设置尺寸")
 
     def update_zoom_status(self) -> None:
-        zoom = int(round(self.editor.zoom() * 100))
-        fitted = (self.editor.fit_to_window()
-                  and self.editor.layout_page_width() + 0.5 < self.editor.page_width())
-        if fitted:
-            page = int(round(self.editor.layout_page_width()))
-            self.status_zoom.setText(f"缩放 {zoom}%　·　页宽 {page} px（适应窗口）")
-        else:
-            self.status_zoom.setText(f"缩放 {zoom}%　·　页宽 {self.editor.page_width()} px")
+        """界面不再保留状态栏；缩放信息由“设置”和实际显示体现。"""
 
     def _text_min_width(self) -> int:
-        """正文栏的最小宽度：允许窗口收窄到「页面按最小缩放刚好放得下」的宽度。
-
-        以前是 85% 页宽，窗口最小只能到 1000+，标题栏会留下大块空白；
-        现在按 MIN_ZOOM 计算，820 px 页宽时窗口最小约 730 px。
-        """
         page_display = int(round(self.editor.page_width() * MIN_ZOOM))
         return self._page_chrome() + self._pane_margins() + page_display
 
     def _apply_min_width(self) -> None:
-        """窗口最小宽度：保证顶部功能按钮全部可见，同时正文不被压扁。
-
-        - 显示分组栏时：最小 920 px，标题 / logo 也在，顶部一排完整；
-        - 隐藏分组栏时：最小 720 px，标题 / logo 让位，但搜索、模式、导出、新建仍然全部显示。
-        顶部不再做“按宽度逐级隐藏按钮”的响应式处理。
-        """
-        base = MIN_WINDOW_WIDTH if self.sidebar.isVisible() else MIN_WINDOW_WIDTH_HIDDEN
-        needed = max(base, self._text_min_width() + self._sidebar_width())
-        self.setMinimumWidth(max(520, int(needed)))
+        needed = max(MIN_WINDOW_WIDTH, self._text_min_width() + RAIL_WIDTH + 20)
+        self.setMinimumWidth(max(720, int(needed)))
 
     def _sidebar_width(self) -> int:
-        """分组栏占的总宽度（含分隔条）。"""
-        return self.sidebar.width() + 1 if self.sidebar.isVisible() else 0
+        """左侧功能栏占的总宽度。"""
+        return RAIL_WIDTH + 1
 
     def _pane_margins(self) -> int:
         """编辑区左右内边距之和（纸张居中时两侧的留白）。"""
@@ -1607,39 +1764,13 @@ class MainWindow(QMainWindow):
     def eventFilter(self, watched, event) -> bool:  # noqa: N802
         if watched is getattr(self, "editor_pane", None) and event.type() == QEvent.Resize:
             self._update_page_width()
-        flyout = getattr(self, "note_flyout", None)
-        if (flyout is not None and flyout.isVisible()
-                and QApplication.activeModalWidget() is None):
-            if (QApplication.activePopupWidget() is None
-                    and event.type() == QEvent.KeyPress
-                    and event.key() == Qt.Key_Escape):
-                self.hide_note_list()
-                return True
-            if (QApplication.activePopupWidget() is None
-                    and event.type() == QEvent.MouseButtonPress):
-                widget = QApplication.widgetAt(event.globalPosition().toPoint())
-                keep_open = (
-                    self._is_inside(widget, flyout)
-                    or self._is_inside(widget, self.sidebar)
-                    or self._is_inside(widget, self.search_edit)
-                )
-                if not keep_open:
-                    self.hide_note_list()
         return super().eventFilter(watched, event)
 
     def resizeEvent(self, event) -> None:  # noqa: N802
         super().resizeEvent(event)
         self._update_page_width()
-        flyout = getattr(self, "note_flyout", None)
-        if flyout is not None and flyout.isVisible():
-            self._position_note_flyout()
-        # 拖动窗口边框 = 整页等比缩放；但**拖动过程中不重排文字**，
-        # 只显示一张毛玻璃模糊快照，停手后再按最终宽度重算字号并显示。
-        if (not getattr(self, "_syncing_zoom", False)
-                and not self.isMaximized() and not self.isFullScreen()):
-            zoom = self._zoom_for_width(self.width())
-            if abs(zoom - self.editor.zoom()) > 0.02:
-                self._preview_scaling(zoom)
+        if hasattr(self, "toast") and self.toast.isVisible():
+            self._position_toast()
 
     def preview_current_note(self) -> None:
         if self.current_note_id is None:
@@ -1722,14 +1853,37 @@ class MainWindow(QMainWindow):
         except (ValueError, KeyError) as exc:
             QMessageBox.critical(self, "导入数据", f"导入失败：{exc}")
             return
-        self.current_note_id = None
-        self.reload_groups()
-        self.reload_notes()
-        self._open_initial_note()
+        self._reset_workspace_after_import()
+        notes = self.db.list_notes()
+        if notes:
+            self.open_note(int(notes[0]["id"]), force=True)
+        else:
+            self.show_home()
         QMessageBox.information(
             self, "导入数据",
-            f"导入完成：新增 {result['notes']} 篇文档、{result['groups']} 个分组。",
+            f"导入完成：新增 {result['notes']} 篇文档、{result.get('folders', result['groups'])} 个文件夹。",
         )
+
+    def _reset_workspace_after_import(self) -> None:
+        """导入（尤其是覆盖导入）后，旧标签指向的文档可能已经不存在。"""
+        if self.editor.active_row_id() is not None:
+            self.editor.finish_row_edit()
+        self._loading = True
+        try:
+            self.current_note_id = None
+            self.title_edit.clear()
+            self.editor.load_note(None, "")
+        finally:
+            self._loading = False
+        while self.tabs.count() > 1:
+            self._remove_tab_widget(self.tabs.count() - 1)
+        self.tabs.blockSignals(True)
+        self.tabs.setCurrentIndex(0)
+        self.tabs.blockSignals(False)
+        self._current_view = "home"
+        self.stack.setCurrentWidget(self.library)
+        self.library.show_overview()
+        self._refresh_nav_state()
 
     def backup_zip(self) -> None:
         default = os.path.join(self.data_dir, "LifeNotes备份.zip")
@@ -1744,10 +1898,118 @@ class MainWindow(QMainWindow):
             return
         QMessageBox.information(self, "备份数据", f"已生成备份：\n{path}")
 
+    @staticmethod
+    def _safe_filename(title: str, extension: str) -> str:
+        stem = re.sub(r'[\\/:*?"<>|]+', "_", (title or "").strip()) or "note"
+        return f"{stem}.{extension}"
+
+    @staticmethod
+    def _unique_export_path(directory: str, filename: str) -> str:
+        base, extension = os.path.splitext(filename)
+        candidate = os.path.join(directory, filename)
+        index = 2
+        while os.path.exists(candidate):
+            candidate = os.path.join(directory, f"{base}_{index}{extension}")
+            index += 1
+        return candidate
+
+    def export_note_markdown(self, note_id: Optional[int] = None) -> None:
+        note_id = note_id or self.current_note_id
+        if note_id is None:
+            self.show_toast("请先打开一篇文档")
+            return
+        self.save_current()
+        note = self.db.get_note(note_id)
+        if not note:
+            return
+        default = os.path.join(self.data_dir, self._safe_filename(note["title"], "md"))
+        path, _ = QFileDialog.getSaveFileName(
+            self, "导出为 Markdown", default, "Markdown 文件 (*.md)")
+        if not path:
+            return
+        try:
+            export_note_to_markdown(self.db, note_id, path)
+        except Exception as exc:  # noqa: BLE001
+            QMessageBox.critical(self, "导出 Markdown", f"导出失败：{exc}")
+            return
+        QMessageBox.information(
+            self, "导出 Markdown",
+            f"已导出为 Markdown：\n{path}\n\n图片会放在同级的 “_assets” 文件夹里。")
+
+    def export_current_markdown(self) -> None:
+        self.export_note_markdown(self.current_note_id)
+
+    def batch_export(self, folder_id: Optional[int] = None) -> None:
+        self.save_current()
+        dialog = BatchExportDialog(self.db, folder_id, docx_available(), self)
+        if dialog.exec() != QDialog.Accepted:
+            return
+        export_format, include_subfolders = dialog.result_values()
+        if folder_id is None:
+            notes = self.db.list_notes()
+        elif include_subfolders:
+            notes = self.db.list_notes_in_tree(folder_id)
+        else:
+            notes = self.db.list_notes(folder_id)
+        if not notes:
+            QMessageBox.information(self, "批量导出", "这个范围内没有文档。")
+            return
+        if export_format == "docx" and not docx_available():
+            QMessageBox.warning(self, "批量导出", "当前环境缺少 python-docx，无法导出 Word。")
+            return
+        directory = QFileDialog.getExistingDirectory(self, "选择导出目录", self.data_dir)
+        if not directory:
+            return
+        progress = QProgressDialog(
+            "正在导出…", "取消", 0, len(notes), self)
+        progress.setWindowTitle("批量导出")
+        progress.setWindowModality(Qt.WindowModal)
+        progress.setMinimumDuration(0)
+        progress.setAutoClose(False)
+        progress.setValue(0)
+        exported = 0
+        errors: list[str] = []
+        canceled = False
+        for index, note in enumerate(notes, start=1):
+            if progress.wasCanceled():
+                canceled = True
+                break
+            progress.setLabelText(f"正在导出：{note.get('title') or '未命名文档'}")
+            progress.setValue(index - 1)
+            QApplication.processEvents()
+            try:
+                if export_format == "markdown":
+                    filename = self._safe_filename(note.get("title") or "", "md")
+                    target = self._unique_export_path(directory, filename)
+                    export_note_to_markdown(self.db, int(note["id"]), target)
+                elif export_format == "docx":
+                    filename = self._safe_filename(note.get("title") or "", "docx")
+                    target = self._unique_export_path(directory, filename)
+                    export_note_to_docx(self.db, int(note["id"]), target)
+                else:
+                    filename = self._safe_filename(note.get("title") or "", "html")
+                    target = self._unique_export_path(directory, filename)
+                    self.write_note_html(int(note["id"]), target)
+                exported += 1
+            except Exception as exc:  # noqa: BLE001
+                errors.append(f"{note.get('title') or '未命名文档'}：{exc}")
+        progress.setValue(len(notes))
+        progress.close()
+        if canceled:
+            QMessageBox.information(
+                self, "批量导出", f"已取消。已导出 {exported} 篇文档。")
+            return
+        message = f"批量导出完成：{exported} 篇文档。\n目录：{directory}"
+        if errors:
+            message += "\n\n以下文档导出失败：\n" + "\n".join(errors[:6])
+            if len(errors) > 6:
+                message += f"\n…另有 {len(errors) - 6} 篇失败"
+        QMessageBox.information(self, "批量导出", message)
+
     def export_note_docx(self, note_id: Optional[int] = None) -> None:
         note_id = note_id or self.current_note_id
         if note_id is None:
-            QMessageBox.information(self, "导出 Word", "请先打开一篇文档。")
+            self.show_toast("请先打开一篇文档")
             return
         if not docx_available():
             QMessageBox.warning(self, "导出 Word", "当前环境缺少 python-docx 组件，无法导出。")
@@ -1855,7 +2117,7 @@ class MainWindow(QMainWindow):
         QMessageBox.information(
             self, "数据统计",
             f"文档数量：{stats['notes']}\n"
-            f"分组数量：{stats['groups']}\n"
+            f"文件夹数量：{stats.get('folders', stats['groups'])}\n"
             f"图片数量：{stats['images']}\n"
             f"图片行数量：{stats.get('rows', 0)}\n"
             f"文字集数量：{stats.get('sets', 0)}\n"
@@ -1921,61 +2183,60 @@ class MainWindow(QMainWindow):
             self, "关于",
             f"<b>{APP_TITLE}</b><br>版本 {APP_VERSION}<br><br>"
             "一个完全本地运行的生活点滴 / 经验笔记软件。<br>"
-            "现代两栏界面：点分组弹出文档列表浮层，编辑区始终拥有最大空间；"
+            "五个固定功能块 + 多文档标签 + “我的文件”总览 + 无限层级文件夹；"
             "<b>图片行</b>是一整页宽的画布，可任意摆放多张图片"
             "（移动 / 拖四角或四边自由拉伸 / 旋转 / 调层级）；行高只由左侧上下拖动条改变，"
             "图片说明只在右键时查看和编辑；图片行直接在正文里就地编辑；表格内插图按单元格宽度自适应；"
-            "支持粗体、下划线、四色文字、表格、固定页宽与整体缩放、自定义分组、"
-            "全文搜索，以及导出 Word / HTML。<br><br>"
+            "支持粗体、下划线、四色文字、表格、固定页宽与整体缩放、"
+            "Markdown / Word / HTML 导出、批量导出和全文搜索。<br><br>"
             f"数据目录：<br>{self.data_dir}",
         )
 
     # ------------------------------------------------------------ 状态/几何
-    def _elided_path(self) -> str:
-        return self.fontMetrics().elidedText(self.data_dir, Qt.ElideMiddle, 170)
-
     def update_status(self) -> None:
-        if self.current_note_id is None:
-            self.status_msg.setText("没有打开的文档")
-            return
-        note = self.db.get_note(self.current_note_id)
-        if note:
-            group = note.get("group_name") or "未分组"
-            self.status_msg.setText(
-                f"分组：{group}　·　更新：{note['updated_at']}"
-            )
+        self._update_window_title()
+        self._refresh_nav_state()
 
     def _restore_geometry(self) -> None:
-        # 允许窗口收窄到“只有一页正文”那么宽（专注模式要用到），
-        # 否则布局的 minimumSizeHint 会把窗口卡在 1100+，专注模式两边仍会留白。
         screen = QApplication.primaryScreen()
-        min_w = 520
+        min_w = MIN_WINDOW_WIDTH
         if screen is not None:
-            min_w = max(520, screen.availableGeometry().width() // 3)
-        self.setMinimumSize(min_w, 400)
-        self.setMinimumWidth(min_w)
+            min_w = max(MIN_WINDOW_WIDTH, min(960, screen.availableGeometry().width() // 2))
+        self.setMinimumSize(min_w, 420)
         geometry = self.settings.value("geometry")
         if geometry is not None:
             self.restoreGeometry(geometry)
         else:
-            screen = QApplication.primaryScreen()
-            width, height = 1400, 880
+            width, height = 1440, 900
             if screen is not None:
                 available = screen.availableGeometry()
-                width = max(940, min(width, available.width() - 60))
-                height = max(620, min(height, available.height() - 60))
+                width = max(MIN_WINDOW_WIDTH, min(width, available.width() - 60))
+                height = max(640, min(height, available.height() - 60))
             self.resize(width, height)
         QTimer.singleShot(0, self._apply_min_width)
-        QTimer.singleShot(0, self._ensure_readable_zoom)
 
     def closeEvent(self, event) -> None:  # noqa: N802
         try:
-            self.hide_note_list()
             if self.editor.active_row_id() is not None:
                 self.editor.finish_row_edit()
             if self._scale_timer is not None:
                 self._scale_timer.stop()
+            self._remember_tab_state()
             self.save_current()
+            tab_ids = []
+            for index in range(1, self.tabs.count()):
+                try:
+                    tab_ids.append(int(self.tabs.tabData(index)))
+                except (TypeError, ValueError):
+                    continue
+            self.settings.setValue("open_tabs", json.dumps(tab_ids))
+            active = 0
+            if self.tabs.currentIndex() > 0:
+                try:
+                    active = int(self.tabs.tabData(self.tabs.currentIndex()))
+                except (TypeError, ValueError):
+                    active = 0
+            self.settings.setValue("active_note_id", active)
         finally:
             self.settings.setValue("geometry", self.saveGeometry())
             self.settings.sync()
