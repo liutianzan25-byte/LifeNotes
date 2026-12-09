@@ -1,8 +1,8 @@
 # UTF-8
 VSVersionInfo(
   ffi=FixedFileInfo(
-    filevers=(6, 0, 1, 0),
-    prodvers=(6, 0, 1, 0),
+    filevers=(1, 0, 0, 0),
+    prodvers=(1, 0, 0, 0),
     mask=0x3f,
     flags=0x0,
     OS=0x40004,
@@ -17,12 +17,12 @@ VSVersionInfo(
         [
           StringStruct('CompanyName', 'LifeNotes'),
           StringStruct('FileDescription', '生活笔记 LifeNotes —— 本地笔记（图片行页内编辑 / 图片说明 / 两栏界面 / 毛玻璃缩放预览）'),
-          StringStruct('FileVersion', '6.0.1.0'),
+          StringStruct('FileVersion', '1.0.0.0'),
           StringStruct('InternalName', 'LifeNotes'),
           StringStruct('LegalCopyright', 'Copyright (C) 2026 LifeNotes'),
           StringStruct('OriginalFilename', 'LifeNotes.exe'),
           StringStruct('ProductName', '生活笔记 LifeNotes'),
-          StringStruct('ProductVersion', '6.0.1.0')
+          StringStruct('ProductVersion', '1.0.0.0')
         ]
       )
     ]),

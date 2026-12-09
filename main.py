@@ -98,7 +98,7 @@ from app.widgets import (
 )
 
 APP_TITLE = "生活笔记 LifeNotes"
-APP_VERSION = "6.0.1"
+APP_VERSION = "1.0.0"
 IMAGE_RE = re.compile(r"lnimg://([A-Za-z0-9_\-]+)")
 ROW_RE = re.compile(r"lnrow://([A-Za-z0-9_\-]+)")
 IMAGE_FILTER = "图片文件 (*.png *.jpg *.jpeg *.bmp *.gif *.webp *.tif *.tiff);;所有文件 (*.*)"

@@ -1,4 +1,4 @@
-# 生活笔记 LifeNotes v6.0.1
+# 生活笔记 LifeNotes v1.0.0
 
 一个**完全本地运行**的生活点滴 / 经验笔记软件（Windows 桌面程序）。
 无需安装、无需联网、不依赖任何云服务，所有内容都保存在本机的一个数据库文件里。
@@ -11,7 +11,7 @@
 
 ![文档列表浮层](assets/screenshot_notes.png)
 
-> **v6.0.1 图片行重构**：把旧版里“自动撑高 / 说明排版 / 局部补丁”全部拿掉，规则改成：
+> **本次更新（v1.0.0）：图片行重构**：把旧版里“自动撑高 / 说明排版 / 局部补丁”全部拿掉，规则改成：
 > **行高只由左侧上 / 下拖动条改变**，拖图片、缩放、拖入 / 粘贴图片都不会改行高；
 > 图片支持**四角 + 四边八方向自由拉伸**；说明**不再显示在正文 / 导出图里**，只在右键图片时
 > 打开「查看 / 编辑说明」；画布内自带撤销 / 重做，`Ctrl+Z` 能一路回到进入编辑时的状态；
@@ -24,8 +24,8 @@
 
 | 文件 | 大小 | 说明 |
 | --- | --- | --- |
-| [`LifeNotes-v6.0.1-win64.zip`](https://github.com/liutianzan25-byte/LifeNotes/releases/download/v6.0.1/LifeNotes-v6.0.1-win64.zip) → 解压后的 `LifeNotes\LifeNotes.exe` | 约 43 MB | **推荐**：免安装文件夹版，不写系统临时目录，启动快、兼容性最好（就是本次修复 “could not create temporary directory” 的方案） |
-| [`LifeNotes-v6.0.1-source.zip`](https://github.com/liutianzan25-byte/LifeNotes/releases/download/v6.0.1/LifeNotes-v6.0.1-source.zip) | 约 1.5 MB | **源码 + 打包配置 + 自检 + 样例数据 + 界面截图 + 交接文档**，以后要改软件（或找 AI 改）只需保留这一个包 |
+| [`LifeNotes-v1.0.0-win64.zip`](https://github.com/liutianzan25-byte/LifeNotes/releases/download/v1.0.0/LifeNotes-v1.0.0-win64.zip) → 解压后的 `LifeNotes\LifeNotes.exe` | 约 43 MB | **推荐**：免安装文件夹版，不写系统临时目录，启动快、兼容性最好（就是本次修复 “could not create temporary directory” 的方案） |
+| [`LifeNotes-v1.0.0-source.zip`](https://github.com/liutianzan25-byte/LifeNotes/releases/download/v1.0.0/LifeNotes-v1.0.0-source.zip) | 约 1.5 MB | **源码 + 打包配置 + 自检 + 样例数据 + 界面截图 + 交接文档**，以后要改软件（或找 AI 改）只需保留这一个包 |
 | `LifeNotes.exe`（单文件） | — | 仓库不再提供成品：安全软件会拦住单文件版解压运行库；需要时按 `build.ps1 -OneFile` 自行打包，日常请用文件夹版 |
 | `数据迁移与备份说明.md` | — | 数据迁移 / 备份 / 换电脑的完整说明 |
 | `交接说明.md` | — | 面向开发者的架构、数据模型、关键坑点与「给 AI 的提示词模板」 |
@@ -70,7 +70,7 @@
 
 **方式 A（推荐）：文件夹版**
 
-1. 解压 `LifeNotes-v6.0.1-win64.zip` 到任意目录，例如 `D:\LifeNotes\`；
+1. 解压 `LifeNotes-v1.0.0-win64.zip` 到任意目录，例如 `D:\LifeNotes\`；
 2. 双击 `LifeNotes.exe` 即可。启动瞬间完成，不写任何临时文件。
 
 **方式 B：单文件版**
