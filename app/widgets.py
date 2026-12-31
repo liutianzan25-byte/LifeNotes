@@ -700,18 +700,23 @@ class ImagePreviewDialog(QDialog):
         available = screen.availableGeometry() if screen is not None else QRect(0, 0, 1280, 800)
         max_w = max(320, available.width() - 140)
         max_h = max(240, available.height() - 200)
-        if self._image.width() <= 0 or self._image.height() <= 0:
+        size = self._image.deviceIndependentSize()
+        if size.width() <= 0 or size.height() <= 0:
             return 1.0
-        return min(max_w / self._image.width(), max_h / self._image.height(), 1.0)
+        return min(max_w / size.width(), max_h / size.height(), 1.0)
 
     def _refresh(self) -> None:
         fit = self._fit_scale() * self._scale
-        width = max(64, int(self._image.width() * fit))
-        height = max(64, int(self._image.height() * fit))
-        pixmap = QPixmap.fromImage(
-            self._image.scaled(width, height, Qt.KeepAspectRatio, Qt.SmoothTransformation)
-        )
-        self.label.setPixmap(pixmap)
+        size = self._image.deviceIndependentSize()
+        width = max(64, int(size.width() * fit))
+        height = max(64, int(size.height() * fit))
+        # 按屏幕设备像素出图，否则高分屏上 QLabel 会把逻辑像素拉大，看着发虚
+        dpr = self.devicePixelRatioF()
+        scaled = self._image.scaled(max(1, int(round(width * dpr))),
+                                    max(1, int(round(height * dpr))),
+                                    Qt.KeepAspectRatio, Qt.SmoothTransformation)
+        scaled.setDevicePixelRatio(dpr)
+        self.label.setPixmap(QPixmap.fromImage(scaled))
 
     def wheelEvent(self, event) -> None:  # noqa: N802
         delta = event.angleDelta().y()

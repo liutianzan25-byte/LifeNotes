@@ -41,6 +41,10 @@ COLORS = {
     "blue": "#1a73e8",
     "green": "#1e8e3e",
     "shadow": "rgba(15, 23, 42, 0.06)",
+    # 滚动条：静止时是一枚柔和的蓝灰胶囊，悬停/拖动才染上主色
+    "scroll_thumb": "#c3cede",
+    "scroll_thumb_hover": "#9fb1cd",
+    "scroll_track": "rgba(47, 111, 235, 0.07)",
 }
 
 
@@ -77,6 +81,9 @@ def stylesheet() -> str:
     QToolButton#NavButton:hover {{ background: {c['hover']}; color: {c['text']}; }}
     QToolButton#NavButton:checked {{ background: {c['accent_soft']}; color: {c['accent_text']}; }}
     QToolButton#NavButton:disabled {{ color: {c['text_faint']}; }}
+    QFrame#NavRail QToolButton#NavButton {{
+        font-size: 7.5pt; padding: 4px 0px 3px 0px; border-radius: 9px;
+    }}
     QWidget#TabStrip {{ background: {c['panel']}; border-bottom: 1px solid {c['border']}; }}
     QTabBar#OpenTabs {{ background: transparent; border: none; }}
     QTabBar#OpenTabs::tab {{
@@ -241,13 +248,30 @@ def stylesheet() -> str:
         border-radius: 8px; padding: 5px 8px;
     }}
 
-    QScrollBar:vertical {{ background: transparent; width: 10px; margin: 2px; }}
-    QScrollBar::handle:vertical {{ background: #cdd3dc; border-radius: 5px; min-height: 32px; }}
-    QScrollBar::handle:vertical:hover {{ background: #b7bfca; }}
-    QScrollBar:horizontal {{ background: transparent; height: 10px; margin: 2px; }}
-    QScrollBar::handle:horizontal {{ background: #cdd3dc; border-radius: 5px; min-width: 32px; }}
+    QScrollBar:vertical {{
+        background: transparent; width: 12px; margin: 4px 3px 4px 0px; border: none;
+    }}
+    QScrollBar:vertical:hover {{ background: {c['scroll_track']}; border-radius: 4px; }}
+    QScrollBar::handle:vertical {{
+        background: {c['scroll_thumb']}; border-radius: 4px; min-height: 40px;
+        margin: 0px 2px;
+    }}
+    QScrollBar::handle:vertical:hover {{ background: {c['scroll_thumb_hover']}; }}
+    QScrollBar::handle:vertical:pressed {{ background: {c['accent']}; }}
+    QScrollBar:horizontal {{
+        background: transparent; height: 12px; margin: 0px 4px 3px 4px; border: none;
+    }}
+    QScrollBar:horizontal:hover {{ background: {c['scroll_track']}; border-radius: 4px; }}
+    QScrollBar::handle:horizontal {{
+        background: {c['scroll_thumb']}; border-radius: 4px; min-width: 40px;
+        margin: 2px 0px;
+    }}
+    QScrollBar::handle:horizontal:hover {{ background: {c['scroll_thumb_hover']}; }}
+    QScrollBar::handle:horizontal:pressed {{ background: {c['accent']}; }}
     QScrollBar::add-line, QScrollBar::sub-line {{ height: 0; width: 0; }}
     QScrollBar::add-page, QScrollBar::sub-page {{ background: transparent; }}
+    QScrollBar::up-arrow, QScrollBar::down-arrow,
+    QScrollBar::left-arrow, QScrollBar::right-arrow {{ image: none; width: 0; height: 0; }}
 
     QSplitter::handle {{ background: transparent; }}
     QSplitter::handle:horizontal {{ width: 1px; background: {c['border']}; }}

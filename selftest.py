@@ -86,7 +86,7 @@ from app.image_row import (  # noqa: E402
 from app.theme import COLORS, stylesheet  # noqa: E402
 from app.metrics import LINE_HEIGHT, rows_to_px  # noqa: E402
 from app.text_set import render_card  # noqa: E402
-from app.scale import scale_html, unscale_html  # noqa: E402
+from app.scale import normalize_body_font, scale_html, unscale_html  # noqa: E402
 
 RESULTS: list[tuple[str, bool, str]] = []
 LOG_LINES: list[str] = []
@@ -283,8 +283,9 @@ def run_selftest(data_dir: str | None = None) -> int:
               window.file_btn is not None
               and window.tabs.count() >= 2
               and window.tabs.tabText(0) == "我的文件"
-              and window.rail.width() == 64,
+              and window.rail.width() == 43,
               f"tabs={window.tabs.count()} rail={window.rail.width()}")
+        check("界面：左上角图标按钮已移除", not hasattr(window, "logo_btn"))
         check("快捷键：粗体 / 下划线不再绑定 Control，Ctrl+F 是文档内搜索",
               window.act_bold.shortcut().isEmpty()
               and window.act_underline.shortcut().isEmpty()
@@ -320,6 +321,43 @@ def run_selftest(data_dir: str | None = None) -> int:
         check("缩放换算：往返一致", unscale_html(scaled, 1.25) == sample)
         check("缩放换算：1.0 时内容不变", scale_html(sample, 1.0) == sample)
 
+        legacy_sizes = (
+            '<p><span style=" font-family:\'Microsoft YaHei UI\'; font-size:10pt;">旧版</span>'
+            '<span style=" font-size:10.99pt;">缩放零头</span>'
+            '<span style=" font-size:16px;">网页粘贴</span></p>'
+        )
+        unified = normalize_body_font(legacy_sizes)
+        check("正文字号统一：10pt / 10.99pt / 16px 全部收敛到 11pt",
+              unified.count("font-size:11pt") == 3
+              and "10pt" not in unified and "16px" not in unified
+              and "Microsoft YaHei UI" not in unified, unified)
+
+        from app.editor import NoteEditor  # noqa: PLC0415
+        probe = NoteEditor(window.db, window)
+        probe.hide()
+        probe.embed_mode = True
+        probe.load_note(None, legacy_sizes)
+        probe_doc = probe.document()
+        probe_sizes = set()
+        for i in range(probe_doc.blockCount()):
+            it = probe_doc.findBlockByNumber(i).begin()
+            while not it.atEnd():
+                frag = it.fragment()
+                if frag.isValid() and frag.text().strip():
+                    fmt = frag.charFormat()
+                    probe_sizes.add(round(fmt.fontPointSize()
+                                          or probe_doc.defaultFont().pointSizeF(), 2))
+                it += 1
+        check("载入旧文档后正文只有一种字号", len(probe_sizes) == 1, str(sorted(probe_sizes)))
+        window.setStyleSheet(stylesheet())
+        app.processEvents()
+        expected_pt = probe._base_point_size * probe.zoom()
+        check("重新应用样式表不会把正文字号压回 10pt",
+              abs(probe_doc.defaultFont().pointSizeF() - expected_pt) < 0.01,
+              f"doc={probe_doc.defaultFont().pointSizeF()} 期望={expected_pt}")
+        probe.deleteLater()
+        app.processEvents()
+
         # 固定页宽 + 整体缩放（先复位：关掉「适应窗口」、显示分组栏，测严格固定页宽）
         window.set_fit_width(False)
         window.editor.set_zoom(1.0)
@@ -336,6 +374,13 @@ def run_selftest(data_dir: str | None = None) -> int:
               str(window.editor.document().defaultFont().pointSizeF()))
         check("缩放比例写入设置", abs(float(window.settings.value("zoom")) - 1.5) < 1e-6,
               str(window.settings.value("zoom")))
+        geo_before_zoom = window.geometry()
+        window.apply_zoom(1.2)
+        for _ in range(3):
+            app.processEvents()
+        check("缩放不动外层界面：窗口位置与大小保持不变",
+              window.geometry() == geo_before_zoom,
+              f"{geo_before_zoom.getRect()} -> {window.geometry().getRect()}")
         window.editor.set_zoom(1.0)
         window.editor.set_page_width(DEFAULT_PAGE_WIDTH)
         check("恢复 100% 与默认页宽",
@@ -451,11 +496,12 @@ def run_selftest(data_dir: str | None = None) -> int:
             table = window.editor.current_table()
             check("表格菜单：增删行列",
                   table is not None and table.rows() == 3 and table.columns() == 4)
-            table_menu = next((a.menu() for a in window.editor.build_context_menu().actions()
-                               if a.text() == "表格操作"), None)
-            check("右键菜单：表格内出现表格操作",
-                  table_menu is not None
-                  and "删除整个表格" in [a.text() for a in table_menu.actions()])
+            menu_texts = [a.text() for a in window.editor.build_context_menu().actions()]
+            check("右键菜单：表格操作已平铺，无二级子菜单",
+                  "删除整个表格" in menu_texts
+                  and all(a.menu() is None
+                          for a in window.editor.build_context_menu().actions()),
+                  str(menu_texts))
 
         # ------------------------------------------------- 3.1 粘贴 / 拖放图片
         clip = QMimeData()
@@ -537,6 +583,13 @@ def run_selftest(data_dir: str | None = None) -> int:
             QTextDocument.ImageResource, QUrl(f"lnrow://{row_id}"))
         check("图片行资源可渲染",
               resource is not None and hasattr(resource, "isNull") and not resource.isNull())
+        row_dpr = window.editor.devicePixelRatioF()
+        check("图片行位图按屏幕设备像素比超采样（高分屏不发虚）",
+              abs(resource.devicePixelRatio() - row_dpr) < 1e-6
+              and resource.width() >= round(
+                  resource.deviceIndependentSize().width() * row_dpr) - 2,
+              f"physical={resource.width()}x{resource.height()} "
+              f"logical={resource.deviceIndependentSize()} dpr={resource.devicePixelRatio()}")
 
         # 图片说明只存文字，不参与渲染
         row_data = window.db.get_image_row(row_id)
@@ -1125,18 +1178,19 @@ def run_selftest(data_dir: str | None = None) -> int:
         menu = window.editor.build_context_menu()
         texts = [action.text() for action in menu.actions()]
         window.editor._context_pos = None
-        check("右键菜单：基础编辑与插入项保留",
-              all(t in texts for t in ("剪切", "复制", "粘贴", "粗体", "下划线",
-                                       "插入表格…", "插入图片行…")),
+        check("右键菜单：插入项保留",
+              all(t in texts for t in ("插入表格…", "插入图片行…")),
+              str(texts))
+        check("右键菜单：剪切 / 复制 / 粘贴 / 粗体 / 下划线已移除",
+              all(t not in texts for t in ("剪切", "复制", "粘贴", "粗体", "下划线")),
               str(texts))
         check("右键菜单：撤销 / 重做 / 文字颜色 / 清除格式已移除",
               all(t not in texts for t in ("撤销", "重做", "文字颜色", "清除格式")),
               str(texts))
         check("右键菜单：不再包含“查找”与“全选”",
               "查找…" not in texts and "全选" not in texts, str(texts))
-        check("右键菜单：粗体 / 下划线不显示快捷键",
-              all(action.shortcut().isEmpty() for action in menu.actions()
-                  if action.text() in ("粗体", "下划线")))
+        check("右键菜单：没有二级子菜单",
+              all(action.menu() is None for action in menu.actions()), str(texts))
 
         # ------------------------------------------------- 3.3 分组/文档管理
         tmp_gid = window.db.create_group("临时分组")
@@ -1194,7 +1248,7 @@ def run_selftest(data_dir: str | None = None) -> int:
               all(btn.isVisible() for btn in (
                   window.file_btn, window.search_btn, window.export_btn,
                   window.shortcuts_btn, window.settings_btn))
-              and window.rail.width() == 64)
+              and window.rail.width() == 43)
         check("界面：我的文件总览显示",
               window.stack.currentWidget() is window.library
               and window.library.mode == "overview"

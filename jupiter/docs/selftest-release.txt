@@ -1,0 +1,80 @@
+﻿[PASS] bootstrap fresh database
+[PASS] welcome note seeded
+[PASS] default folder seeded
+[PASS] read welcome note bundle
+[PASS] welcome note stores warm HTML
+[PASS] create root folder
+[PASS] create nested folder
+[PASS] reject duplicate sibling
+[PASS] same name allowed under another parent
+[PASS] reject moving folder into descendant
+[PASS] rename folder
+[PASS] move folder across tree
+[PASS] create note in nested folder
+[PASS] save rich note
+[PASS] move note
+[PASS] bootstrap after mutations
+[PASS] note folder path updates
+[PASS] store PNG image
+[PASS] sniff PNG mime
+[PASS] reject non-image uploads
+[PASS] create image row
+[PASS] save image row with caption
+[PASS] rows are loaded only when referenced
+[PASS] embed image row placeholder
+[PASS] reload note with image row
+[PASS] caption persisted
+[PASS] row height invariant preserved
+[PASS] media bytes are served from DB
+[PASS] create text set
+[PASS] embed text set placeholder
+[PASS] update text set
+[PASS] search finds text-set content
+[PASS] search result contains the note
+[PASS] search title and body
+[PASS] search has hits
+[PASS] record edit time from displayed date
+[PASS] edit record stores supplied date and description
+[PASS] record a second edit time on the same note
+[PASS] multiple edit records receive separate ids
+[PASS] bootstrap after edit record
+[PASS] note metadata exposes all records newest first
+[PASS] reject invalid edit date
+[PASS] modify one edit record date and description
+[PASS] edit record update replaces both fields without touching the other record
+[PASS] persist UI settings
+[PASS] settings file stores zoom and width
+[PASS] clamp unreasonable UI settings
+[PASS] UI values clamped to safe ranges
+[PASS] export full JSON
+[PASS] JSON export includes base64 images
+[PASS] JSON export includes both notes
+[PASS] JSON export includes multiple edit records
+[PASS] merge import skips existing notes
+[PASS] merge import adds new note
+[PASS] bootstrap after import
+[PASS] imported note visible in list
+[PASS] create ZIP backup
+[PASS] backup contains SQLite database
+[PASS] backup contains JSON snapshot
+[PASS] add orphan image
+[PASS] add orphan text set
+[PASS] clean unused data
+[PASS] orphan images cleaned
+[PASS] orphan text sets cleaned
+[PASS] prepare folder to delete
+[PASS] bootstrap before folder delete
+[PASS] move note into folder to delete
+[PASS] delete folder safely
+[PASS] note promoted to parent folder
+[PASS] delete one of several edit records
+[PASS] read note after deleting one edit record
+[PASS] only the selected edit record is removed
+[PASS] delete last edit record of note
+[PASS] read note after deleting all edit records
+[PASS] deleted edit records are no longer shown
+[PASS] delete note
+[PASS] deleted note is gone
+
+木星书房后端自检：共 77 项，失败 0 项
+SELFTEST_OK

@@ -106,11 +106,11 @@ from app.widgets import (
 )
 
 APP_TITLE = "生活笔记 LifeNotes"
-APP_VERSION = "2.0.1"
+APP_VERSION = "2.0.2"
 IMAGE_RE = re.compile(r"lnimg://([A-Za-z0-9_\-]+)")
 ROW_RE = re.compile(r"lnrow://([A-Za-z0-9_\-]+)")
 IMAGE_FILTER = "图片文件 (*.png *.jpg *.jpeg *.bmp *.gif *.webp *.tif *.tiff);;所有文件 (*.*)"
-RAIL_WIDTH = 64                   # 最左侧五个功能图标栏
+RAIL_WIDTH = 43                   # 最左侧五个功能图标栏
 TAB_STRIP_HEIGHT = 48             # “我的文件” + 文档标签栏
 MIN_WINDOW_WIDTH = 860
 _DEFAULT_CONTEXT = object()       # 新建文档 / 文件夹时按当前页面推断位置
@@ -268,8 +268,8 @@ class MainWindow(QMainWindow):
         button = QToolButton(self.rail)
         button.setObjectName("NavButton")
         button.setText(text)
-        icon = theme.icon(icon_name, COLORS["text_muted"], 21)
-        normal = icon.pixmap(QSize(42, 42))
+        icon = theme.icon(icon_name, COLORS["text_muted"], 18)
+        normal = icon.pixmap(QSize(36, 36))
         if not normal.isNull():
             faded = QPixmap(normal.size())
             faded.setDevicePixelRatio(normal.devicePixelRatio())
@@ -280,10 +280,10 @@ class MainWindow(QMainWindow):
             painter.end()
             icon.addPixmap(faded, QIcon.Disabled, QIcon.Off)
         button.setIcon(icon)
-        button.setIconSize(QSize(21, 21))
+        button.setIconSize(QSize(18, 18))
         button.setToolButtonStyle(Qt.ToolButtonTextUnderIcon)
         button.setCursor(Qt.PointingHandCursor)
-        button.setFixedSize(52, 56)
+        button.setFixedSize(39, 50)
         button.clicked.connect(slot)
         return button
 
@@ -306,18 +306,8 @@ class MainWindow(QMainWindow):
         self.rail.setObjectName("NavRail")
         self.rail.setFixedWidth(RAIL_WIDTH)
         rail_layout = QVBoxLayout(self.rail)
-        rail_layout.setContentsMargins(6, 12, 6, 12)
+        rail_layout.setContentsMargins(2, 12, 2, 12)
         rail_layout.setSpacing(6)
-
-        self.logo_btn = QToolButton(self.rail)
-        self.logo_btn.setObjectName("NavButton")
-        self.logo_btn.setIcon(app_icon)
-        self.logo_btn.setIconSize(QSize(28, 28))
-        self.logo_btn.setFixedSize(52, 48)
-        self.logo_btn.setCursor(Qt.PointingHandCursor)
-        self.logo_btn.clicked.connect(self.show_home)
-        rail_layout.addWidget(self.logo_btn, 0, Qt.AlignHCenter)
-        rail_layout.addSpacing(8)
 
         self.file_btn = self._rail_button("doc", "文件", self.show_current_files)
         self.file_btn.setCheckable(True)
@@ -1490,7 +1480,8 @@ class MainWindow(QMainWindow):
                 image = QImage.fromData(got[1])
                 title = "图片"
         if image is None or image.isNull():
-            image = render_row(self.db, row, 1.0)
+            image = render_row(self.db, row, 1.0,
+                               device_pixel_ratio=self.devicePixelRatioF())
             title = "图片行"
         if image is None or image.isNull():
             return
@@ -1557,28 +1548,14 @@ class MainWindow(QMainWindow):
         self.apply_zoom(1.0)
 
     def apply_zoom(self, new_zoom: float) -> None:
-        """缩放 = 改窗口宽度 + 改正文字号，两者一次性同步完成（不做逐帧动画，避免抖）。"""
+        """缩放只改正文与图片的比例：窗口位置、大小和外面的界面一律不动。
+
+        页面比窗口宽时由编辑区自己出横向滚动条，不再靠撑窗口来腾地方。
+        """
         new_zoom = max(MIN_ZOOM, min(MAX_ZOOM, float(new_zoom)))
         if abs(new_zoom - self.editor.zoom()) < 1e-6:
             return
-        self._syncing_zoom = True
-        try:
-            if not self.isMaximized() and not self.isFullScreen():
-                target = self._target_window_width_for_zoom(new_zoom)
-                target = max(target, self.minimumWidth())
-                geo = self.geometry()
-                if target != geo.width():
-                    sidebar = self._sidebar_width()
-                    page_center = self.page_card.mapToGlobal(self.page_card.rect().center()).x()
-                    end_x = int(round(page_center - (target + sidebar) / 2.0))
-                    screen = self.screen() or QApplication.primaryScreen()
-                    if screen is not None:
-                        avail = screen.availableGeometry()
-                        end_x = max(avail.left(), min(end_x, avail.right() - target))
-                    self.setGeometry(end_x, geo.y(), target, geo.height())
-            self.editor.set_zoom(new_zoom)
-        finally:
-            self._syncing_zoom = False
+        self.editor.set_zoom(new_zoom)
         self._update_page_width()
 
     def _preview_scaling(self, zoom: float) -> None:

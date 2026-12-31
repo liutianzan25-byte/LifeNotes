@@ -1,0 +1,9 @@
+/target/
+/.zig-cache/
+/_devtest/
+/dist/
+/tools/__pycache__/
+/tools/node_modules/
+*.log
+*.tmp
+.DS_Store

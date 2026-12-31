@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self'; font-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'">
+  <title>LifeNotes · 生活笔记</title>
+  <link rel="icon" href="/favicon.ico">
+  <link rel="stylesheet" href="/css/style.css">
+</head>
+<body>
+  <div id="bootScreen" class="boot-screen" aria-live="polite">
+    <div class="boot-orbit" aria-hidden="true"><span></span><span></span><span></span></div>
+    <img class="boot-planet" src="/assets/logo.svg" alt="">
+    <div class="boot-word">LifeNotes</div>
+    <div class="boot-sub">木星书房 · 正在展开你的星图</div>
+    <div class="boot-line"><i></i></div>
+  </div>
+
+  <div id="app" class="app is-loading" aria-hidden="true">
+    <div class="workspace">
+      <header id="tabbar" class="tabbar"></header>
+      <main id="viewHost" class="view-host">
+        <section id="libraryView" class="library-view" aria-label="我的文件"></section>
+        <section id="editorView" class="editor-view is-hidden" aria-label="文档编辑器">
+          <div class="toolbar-slot">
+            <div id="editorToolbar" class="editor-toolbar" role="toolbar" aria-label="编辑工具栏"></div>
+          </div>
+          <div id="paperScroll" class="paper-scroll">
+            <div id="paperStage" class="paper-stage">
+              <article id="paper" class="paper">
+                <div class="paper-watermark" aria-hidden="true"></div>
+                <header class="paper-head">
+                  <div id="paperCrumb" class="paper-crumb"></div>
+                  <input id="noteTitle" class="title-input" type="text" placeholder="无标题笔记" maxlength="240" autocomplete="off" spellcheck="false" aria-label="笔记标题">
+                  <div class="paper-meta" id="paperMeta"></div>
+                  <div class="paper-rule"><span></span></div>
+                </header>
+                <div id="richEditor" class="rich-editor" contenteditable="true" spellcheck="false" aria-label="笔记正文"></div>
+              </article>
+              <footer class="paper-imprint"><span>LifeNotes</span><i></i><span>木星书房</span><i></i><span>本地保存</span></footer>
+            </div>
+          </div>
+          <div id="findBar" class="findbar is-hidden" role="search">
+            <span class="find-icon" data-icon="search"></span>
+            <input id="findInput" type="text" placeholder="在这篇笔记里查找…" autocomplete="off" spellcheck="false">
+            <span id="findCount" class="find-count">0 / 0</span>
+            <button class="find-nav" id="findPrev" aria-label="上一个">↑</button>
+            <button class="find-nav" id="findNext" aria-label="下一个">↓</button>
+            <button class="find-close" id="findClose" aria-label="关闭查找">×</button>
+          </div>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <div id="toastHost" class="toast-host" aria-live="polite"></div>
+  <div id="contextRoot"></div>
+  <div id="popoverRoot"></div>
+  <div id="modalRoot"></div>
+  <div id="lightboxRoot"></div>
+
+  <script src="/js/exporters.js"></script>
+  <script src="/js/image-row.js"></script>
+  <script src="/js/editor.js"></script>
+  <script src="/js/app.js"></script>
+</body>
+</html>

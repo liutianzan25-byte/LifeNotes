@@ -1,0 +1,41 @@
+[package]
+name = "lifenotes"
+version = "3.1.1"
+edition = "2024"
+description = "LifeNotes · 木星书房 — a warm, local-first notes app powered by Rust and WebView2"
+authors = ["LifeNotes"]
+license = "MIT"
+default-run = "LifeNotes"
+
+[lib]
+name = "lifenotes_core"
+path = "src/lib.rs"
+
+[[bin]]
+name = "LifeNotes"
+path = "src/main.rs"
+
+[[bin]]
+name = "ln-selftest"
+path = "src/bin/ln_selftest.rs"
+
+[dependencies]
+anyhow = "1"
+base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+http = "1"
+rfd = "0.18"
+rusqlite = { version = "0.44", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tao = "0.38.0"
+uuid = { version = "1", features = ["v4"] }
+wry = "0.58.2"
+zip = { version = "0.6.6", default-features = false, features = ["deflate"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 4
+opt-level = "s"
+strip = true
+panic = "abort"

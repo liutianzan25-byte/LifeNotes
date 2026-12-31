@@ -236,12 +236,20 @@ def draw_row(painter: QPainter, db, row: dict) -> None:
 
 
 def render_row(db, row: dict, scale: float = 1.0, *, background: bool = True,
-               border: bool = True) -> QImage:
+               border: bool = True, device_pixel_ratio: float = 1.0) -> QImage:
+    """把整行画成一张位图。
+
+    device_pixel_ratio 是显示这块位图的屏幕缩放比：按它超采样并打在图上，
+    Qt 显示时才不用把逻辑像素拉大，高分屏（125% / 150% / 200%）下才不会发虚。
+    """
     row = normalize_row(row, int(row.get("width") or DEFAULT_ROW_WIDTH))
     scale = max(0.05, float(scale))
+    dpr = max(1.0, float(device_pixel_ratio))
     width = max(1, int(round(row["width"] * scale)))
     height = max(1, int(round(row["height"] * scale)))
-    image = QImage(width, height, QImage.Format_ARGB32_Premultiplied)
+    image = QImage(max(1, int(round(width * dpr))), max(1, int(round(height * dpr))),
+                   QImage.Format_ARGB32_Premultiplied)
+    image.setDevicePixelRatio(dpr)
     image.fill(QColor("#ffffff") if background else Qt.transparent)
     painter = QPainter(image)
     painter.setRenderHint(QPainter.Antialiasing, True)

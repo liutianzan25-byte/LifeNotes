@@ -75,7 +75,7 @@ from .image_row import (
 from . import theme
 from .imagelib import is_image_path, prepare_image_bytes
 from .metrics import BODY_POINT_SIZE, px_to_rows, rows_to_px
-from .scale import scale_html
+from .scale import BODY_FONT_FAMILY, normalize_body_font, scale_html
 from .text_set import (
     CARD_HEIGHT,
     CARD_WIDTH,
@@ -189,7 +189,7 @@ class NoteEditor(QTextEdit):
         self.setAutoFormatting(QTextEdit.AutoNone)
         self.setFrameShape(QTextEdit.NoFrame)
         self._base_point_size = BASE_POINT_SIZE
-        font = QFont("Microsoft YaHei", 1)
+        font = QFont(BODY_FONT_FAMILY, 1)
         font.setPointSizeF(self._base_point_size)
         self.setFont(font)
         self.document().setDefaultFont(font)
@@ -203,7 +203,8 @@ class NoteEditor(QTextEdit):
         self._normal_cursor_width = max(1, self.cursorWidth())
         self.embed_mode = False
         self._image_cache: set[str] = set()
-        self._row_cache: dict[tuple[str, float], bool] = {}
+        self._row_cache: dict[tuple, bool] = {}
+        self._row_dpr = self.devicePixelRatioF()
         self._text_set_cache: dict[tuple[str, float], bool] = {}
         self._scroll_anim: Optional[QPropertyAnimation] = None
         self._fit_to_window = True
@@ -352,14 +353,31 @@ class NoteEditor(QTextEdit):
             self._resize_render_timer.start()
             self.layoutWidthChanged.emit(int(self.lineWrapColumnOrWidth()))
 
+    def changeEvent(self, event) -> None:  # noqa: N802
+        super().changeEvent(event)
+        if event.type() == QEvent.ScreenChangeInternal:
+            dpr = self.devicePixelRatioF()
+            if abs(dpr - self._row_dpr) > 1e-3:
+                # 拖到缩放比不同的显示器：图片行位图得按新的设备像素比重画
+                self._row_dpr = dpr
+                self._row_cache.clear()
+                self._resize_render_timer.start()
+
     def _apply_document_font(self) -> None:
         """把文档默认字号设为 基准字号 × 缩放。
 
         Qt 中「未显式设置字号」的文字（绝大多数正文、标题的 x-large 等相对字号）
         都跟随文档默认字体，因此改这里就能让整篇文字与图片同步缩放。
         """
-        font = QFont("Microsoft YaHei", 1)
-        font.setPointSizeF(self._base_point_size * self._zoom)
+        size = self._base_point_size * self._zoom
+        # 全局样式表的 `* { font-size: 10pt }` 会在每次重新 polish 时把控件字体
+        # 压回 10pt，并连带改写文档默认字体；控件级样式表优先级更高，钉住它。
+        self.setStyleSheet(
+            f'QTextEdit#Body {{ font-family: "{BODY_FONT_FAMILY}";'
+            f" font-size: {size:g}pt; }}"
+        )
+        font = QFont(BODY_FONT_FAMILY, 1)
+        font.setPointSizeF(size)
         self.setFont(font)
         self.document().setDefaultFont(font)
 
@@ -371,8 +389,8 @@ class NoteEditor(QTextEdit):
         """
         factor = self._render_factor or 1.0
         if abs(factor - 1.0) < 1e-9:
-            return self.toHtml()
-        return scale_html(self.toHtml(), 1.0 / factor)
+            return normalize_body_font(self.toHtml())
+        return normalize_body_font(scale_html(self.toHtml(), 1.0 / factor))
 
     def _render_canonical(self) -> None:
         """按当前缩放/页宽重新渲染。
@@ -441,7 +459,7 @@ class NoteEditor(QTextEdit):
         if self._row_canvas is not None:
             self.finish_row_edit()
         self.note_id = note_id
-        self._canonical_html = html or ""
+        self._canonical_html = normalize_body_font(html or "")
         self._dirty_since_render = False
         self._render_canonical()
 
@@ -562,10 +580,12 @@ class NoteEditor(QTextEdit):
     def _register_row_resource(self, row_id: str, row: dict, force: bool = False) -> bool:
         if not row:
             return False
-        key = (row_id, round(self._row_resource_scale(row), 2))
+        dpr = self.devicePixelRatioF()
+        key = (row_id, round(self._row_resource_scale(row), 2), round(dpr, 2))
         if not force and key in self._row_cache:
             return True
-        image = render_row(self.db, row, self._row_resource_scale(row))
+        image = render_row(self.db, row, self._row_resource_scale(row),
+                           device_pixel_ratio=dpr)
         if image.isNull():
             return False
         self.document().addResource(
@@ -2103,8 +2123,6 @@ class NoteEditor(QTextEdit):
 
         menu = QMenu(self)
         menu.setStyleSheet(theme.stylesheet())
-        cursor = self.textCursor()
-        has_selection = cursor.hasSelection()
         image_position = self.selected_image_position()
 
         click_position = (self.image_position_at(self._context_pos)
@@ -2161,26 +2179,6 @@ class NoteEditor(QTextEdit):
                 lambda: self.delete_image_row_at(click_position))
             return menu
 
-        cut = menu.addAction("剪切")
-        cut.setEnabled(has_selection)
-        cut.triggered.connect(self.cut)
-        copy = menu.addAction("复制")
-        copy.setEnabled(has_selection)
-        copy.triggered.connect(self.copy)
-        paste = menu.addAction("粘贴")
-        paste.triggered.connect(self.paste)
-        menu.addSeparator()
-
-        bold = menu.addAction(theme.icon("bold", COLORS["text"], 18), "粗体")
-        bold.setCheckable(True)
-        bold.setChecked(self.is_bold())
-        bold.triggered.connect(self.toggle_bold)
-        underline = menu.addAction(theme.icon("underline", COLORS["text"], 18), "下划线")
-        underline.setCheckable(True)
-        underline.setChecked(self.is_underlined())
-        underline.triggered.connect(self.toggle_underline)
-        menu.addSeparator()
-
         table_action = menu.addAction(theme.icon("table", COLORS["text_muted"], 18), "插入表格…")
         table_action.triggered.connect(self.insertTableRequested.emit)
         if not self.embed_mode:
@@ -2214,15 +2212,22 @@ class NoteEditor(QTextEdit):
 
         table = self.current_table()
         if table is not None:
-            table_menu = menu.addMenu("表格操作")
-            table_menu.addAction("上方插入行", lambda: self.table_insert_row(False))
-            table_menu.addAction("下方插入行", lambda: self.table_insert_row(True))
-            table_menu.addAction("左侧插入列", lambda: self.table_insert_column(False))
-            table_menu.addAction("右侧插入列", lambda: self.table_insert_column(True))
-            table_menu.addSeparator()
-            table_menu.addAction("删除当前行", self.table_delete_row)
-            table_menu.addAction("删除当前列", self.table_delete_column)
-            table_menu.addAction("删除整个表格", self.table_delete)
+            menu.addSeparator()
+            menu.addAction(theme.icon("up", COLORS["text_muted"], 18), "上方插入行",
+                           lambda: self.table_insert_row(False))
+            menu.addAction(theme.icon("down", COLORS["text_muted"], 18), "下方插入行",
+                           lambda: self.table_insert_row(True))
+            menu.addAction(theme.icon("table", COLORS["text_muted"], 18), "左侧插入列",
+                           lambda: self.table_insert_column(False))
+            menu.addAction(theme.icon("table", COLORS["text_muted"], 18), "右侧插入列",
+                           lambda: self.table_insert_column(True))
+            menu.addSeparator()
+            menu.addAction(theme.icon("trash", COLORS["text_muted"], 18), "删除当前行",
+                           self.table_delete_row)
+            menu.addAction(theme.icon("trash", COLORS["text_muted"], 18), "删除当前列",
+                           self.table_delete_column)
+            menu.addAction(theme.icon("trash", COLORS["danger"], 18), "删除整个表格",
+                           self.table_delete)
 
         return menu
 
