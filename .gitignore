@@ -17,6 +17,7 @@ LifeNotesData/
 
 # Test & diagnostic scratch
 _devtest/
+_qa/
 _tempfail/
 lifenotes_selftest_*/
 *.log

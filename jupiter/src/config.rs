@@ -136,6 +136,44 @@ fn portable_data_dir(exe_dir: &Path) -> Option<PathBuf> {
     }
 }
 
+/// Choose the WebView2 user-data directory.
+///
+/// A normal installed copy lives under `Program Files`, where WebView2 cannot
+/// create its default cache beside the executable. Installed builds therefore
+/// use `%LOCALAPPDATA%\LifeNotes\WebView2`, which is also preserved across
+/// upgrades. Portable copies keep the cache beside the executable.
+pub fn resolve_webview_data_dir(
+    exe_dir: &Path,
+    config_dir: &Path,
+    portable: bool,
+    local_app_data: Option<&Path>,
+    override_dir: Option<&Path>,
+) -> PathBuf {
+    if let Some(path) = override_dir {
+        return path.to_path_buf();
+    }
+    if portable {
+        return exe_dir.join("LifeNotes.exe.WebView2");
+    }
+    if let Some(local) = local_app_data {
+        return local.join(APP_NAME).join("WebView2");
+    }
+    config_dir.join("WebView2")
+}
+
+pub fn webview_data_dir(paths: &AppPaths) -> PathBuf {
+    let portable = paths.exe_dir.join("portable.txt").exists() || paths.exe_dir.join("LifeNotesData").is_dir();
+    let local = env_path("LOCALAPPDATA");
+    let override_dir = env_path("LIFENOTES_WEBVIEW_DIR");
+    resolve_webview_data_dir(
+        &paths.exe_dir,
+        &paths.config_dir,
+        portable,
+        local.as_deref(),
+        override_dir.as_deref(),
+    )
+}
+
 fn load_config_raw(config_path: &Path) -> AppConfig {
     fs::read_to_string(config_path)
         .ok()

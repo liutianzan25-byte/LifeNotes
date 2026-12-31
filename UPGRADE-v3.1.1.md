@@ -1,6 +1,6 @@
 # LifeNotes v3.1.1 · 木星书房 — 反馈修订
 
-日期：2026-12-20　基于 v3.1.0 的五项反馈修订。
+日期：2026-12-20（五项界面反馈修订）；2026-12-31（Windows 安装版与 GitHub 发布补充）。
 
 ## 本次修改
 
@@ -56,9 +56,20 @@
 - 新的有序列表图标使用 16×16px 的 CSS 网格（与相邻无序列表图标的 `.svg-icon` 测量尺寸同为 16×16）：左列真实数字 `1`、`2`、`3`，右列三条圆端横线，字号 6px、粗细 700；`currentColor` 会跟随按钮激活色变化。
 - 在 DPR2 截图下清晰读出 1、2、3，并且和旁边图标大小完全一致（没有上一版临时用 24px 图标造成的“大一号”问题）。
 
+### 6. Windows 安装版（2026-12-31 补充）
+
+- 新增基于 **Inno Setup 6.7+** 的标准 Windows 安装程序：`LifeNotes-Setup-3.1.1.exe`。安装脚本位于 `jupiter/installer/LifeNotes.iss`，安装界面使用随源码保存的简体中文提示。
+- 中文安装向导会分配安装位置（默认 `C:\Program Files\LifeNotes`，也可选择当前用户安装或自行更改），创建开始菜单入口，默认创建桌面快捷方式（可取消），并在“设置 → 应用”登记标准卸载程序；安装完成后可勾选启动。
+- 安装程序检测 Microsoft Edge WebView2 Runtime；缺失时说明原因、可直接打开微软官方下载页，并停止安装以免装上一个无法启动的程序。
+- 修复受保护目录下的 WebView2 缓存写入：安装版的用户数据目录改为 `%LOCALAPPDATA%\LifeNotes\WebView2`，WebView2 通过显式 `WebContext` 使用该目录；便携版仍把缓存放在 exe 旁的 `LifeNotes.exe.WebView2`；新增 `LIFENOTES_WEBVIEW_DIR` 便于隔离测试。这样安装到 `Program Files` 时，普通用户不会再尝试在程序目录里创建缓存。
+- 升级/覆盖安装保留 `文档\LifeNotes\lifenotes.db`、`%APPDATA%\LifeNotes\jupiter.json` 与缓存；卸载只移除程序文件、快捷方式与卸载登记，不删除笔记和配置。
+- 安装程序未购买商业代码签名证书；README 与使用说明中如实说明了可能出现的 SmartScreen“未知发布者”提示及 SHA-256 校验方法。
+- 新增两张旧版/新版对比图（主界面、编辑页），均使用真实截图：旧版为 v2.0.1 原始截图，新版为 v3.1.1 隔离运行截图；同时新增界面截图 `jupiter/docs/library-jupiter.png` 及可复现的合成脚本 `jupiter/tools/make_comparison.py`。
+- README、`jupiter/README.md`、安装目录 `使用说明.txt` 与 GitHub Release 说明同步更新；新增 MIT `LICENSE`。
+
 ## 验证
 
-- `ln-selftest`：**77 项，失败 0**，包含多条记录的创建、更新、按 id 删除、顺序、非法日期拒绝、JSON 导出、只删除指定记录、删除最后一条后数组为空；并覆盖合并导入不再重复记录。
+- `ln-selftest`：**80 项，失败 0**。原有 77 项包含多条记录的创建、更新、按 id 删除、顺序、非法日期拒绝、JSON 导出、只删除指定记录、删除最后一条后数组为空，以及合并导入不再重复记录；新增 3 项验证安装版 WebView2 缓存进入 `%LOCALAPPDATA%`、便携版缓存留在 exe 旁、`LIFENOTES_WEBVIEW_DIR` 覆盖生效。
 - 真实库副本迁移：v3.1.0 单条记录表被迁移为多条表，预置旧记录保留（`id=1`，日期 2026-11-12，说明保留）。
 - WebView2（隔离副本，820×861 + DPR2 截图）：
   - 工具条 720px，1040 下 `scrollWidth == clientWidth == 718`、缩放组右缘 706；完整 DPR2 截图无长空白。
@@ -66,11 +77,13 @@
   - 颜色折叠光标行为见上。
   - 编辑时间：旧笔记 4 无记录打开时日期默认 `2026-12-09`（其原 updated_at，不是今天）；添加两条记录后列表中两条按日期倒序；编辑其中一条、删除另一条均只影响目标条目；关闭重开后数据仍在；卡片显示最新日期 + 记录数 `2`。
 - 上一版已验证的删除、空白新建笔记关闭询问、右键复制/粘贴、纯文本粘贴、颜色粗圆框、窄窗口等行为保持不变。
+- Windows 安装程序：用 Inno Setup 6.7.3 编译成功（Setup 文件版本 3.1.1.0）。安装文件装载、隔离目录安装与 WebView2 检测由跳过开始菜单和卸载登记的 QA 变体验证通过，安装出的 `LifeNotes.exe` SHA-256 与发布 stage 一致。受当前自动化会话的权限限制，最终安装向导没有在本机写入开始菜单快捷方式、HKCU 卸载登记并执行卸载；这些由标准 Inno Setup 机制在普通桌面会话中完成，用户可双击安装程序进行最终验收。全部测试均未写入真实笔记数据库。
 
 ## 交付
 
-- `dist/LifeNotes-v3.1.1-jupiter-win64.zip`：新版免安装包（LifeNotes.exe 已嵌入木星图标与 3.1.1.0 版本资源、WebView2Loader.dll、README、UPGRADE、使用说明）。
-- `dist/LifeNotes-v3.1.1-jupiter-source.zip`：完整源码（Rust、界面、图标、脚本、文档、77 项自检结果与安全截图）。
-- `dist/SHA256SUMS-v3.1.1.txt`：新版包与桌面旧版备份的 SHA-256。
-- 安装位置：`D:\LifeNotes\`（覆盖 v3.1.0；旧的 `LifeNotes.exe.WebView2` 用户数据目录保留不动）。
-- 真实数据库和真实 AppData 仍未被本轮测试写入；下次启动 v3.1.1 时会在真实库副本上自动执行一次旧 `edit_records` 表迁移（新建表、保留任何已有记录）。
+- `dist/LifeNotes-Setup-3.1.1.exe`：**推荐**的 Windows 安装程序（Inno Setup，x64，含简体中文向导、开始菜单/桌面快捷方式、卸载入口与 WebView2 检测）。
+- `dist/LifeNotes-v3.1.1-jupiter-win64.zip`：新版免安装包（LifeNotes.exe 已嵌入木星图标与 3.1.1.0 版本资源、WebView2Loader.dll、README、UPGRADE、使用说明、LICENSE）。
+- `dist/LifeNotes-v3.1.1-jupiter-source.zip`：完整源码（Rust、界面、图标、安装脚本、文档、80 项自检结果、对比图及原始截图）。
+- `dist/SHA256SUMS-v3.1.1.txt`：安装程序、免安装包与源码包三个发布文件的 SHA-256。
+- 本机实际安装：未在本自动化会话中执行；自动化沙箱拒绝安装程序写入开始菜单快捷方式和 HKCU 卸载登记。请双击 `LifeNotes-Setup-3.1.1.exe` 按中文向导完成安装（默认所有用户安装到 `C:\Program Files\LifeNotes`；非管理员可选当前用户安装）。
+- 真实数据库和真实用户数据未被自动化测试写入；所有截图与验货使用隔离副本。新的 WebView2 缓存位置只在安装版实际运行时创建，不使用真实数据启动不会改变笔记库。

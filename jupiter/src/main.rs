@@ -1,7 +1,7 @@
 #![windows_subsystem = "windows"]
 
 use lifenotes_core::api::Backend;
-use lifenotes_core::config::resolve_paths;
+use lifenotes_core::config::{resolve_paths, webview_data_dir};
 use serde_json::{Value, json};
 use std::borrow::Cow;
 use std::fs;
@@ -14,7 +14,7 @@ use tao::event::{Event, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoop};
 use tao::window::{Icon, WindowBuilder};
 use wry::http::{Request, Response};
-use wry::{NewWindowResponse, WebViewBuilder, WebViewBuilderExtWindows};
+use wry::{NewWindowResponse, WebContext, WebViewBuilder, WebViewBuilderExtWindows};
 
 const ICON_RGBA: &[u8] = include_bytes!("../assets/icon.rgba");
 const ICON_SIZE: u32 = 256;
@@ -179,7 +179,17 @@ fn main() {
     let protocol_backend = backend.clone();
     let devtools = std::env::var("LIFENOTES_DEVTOOLS").map(|v| v == "1").unwrap_or(false);
     let init = "window.__LN_DESKTOP__ = true; window.__LN_APP_VERSION__ = '3.1.1';";
-    let webview_builder = WebViewBuilder::new()
+    // Keep the WebView2 profile out of Program Files. This context must stay
+    // alive for the whole event loop, so it lives in `main` beside the window.
+    let webview_profile = webview_data_dir(&paths);
+    if let Err(e) = fs::create_dir_all(&webview_profile) {
+        fail(&format!(
+            "无法创建 WebView2 数据目录：\n{}\n\n{e}",
+            webview_profile.display()
+        ));
+    }
+    let mut web_context = WebContext::new(Some(webview_profile));
+    let webview_builder = WebViewBuilder::new_with_web_context(&mut web_context)
         .with_url("lifenotes://app/index.html")
         .with_background_color(panel_rgba())
         .with_hotkeys_zoom(false)

@@ -4,7 +4,7 @@
 
 use base64::Engine;
 use lifenotes_core::api::Backend;
-use lifenotes_core::config::{AppConfig, AppPaths, save_config};
+use lifenotes_core::config::{AppConfig, AppPaths, resolve_webview_data_dir, save_config};
 use serde_json::{Value, json};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -43,6 +43,38 @@ fn main() {
     let _ = fs::remove_dir_all(&root);
     fs::create_dir_all(&root).unwrap();
     let mut c = Checker { passed: 0, failed: 0 };
+    // Installed builds must never try to create the WebView2 cache under
+    // Program Files; portable builds keep it next to the executable.
+    let installed_cache = resolve_webview_data_dir(
+        Path::new(r"C:\Program Files\LifeNotes"),
+        Path::new(r"C:\Users\Alice\AppData\Roaming\LifeNotes"),
+        false,
+        Some(Path::new(r"C:\Users\Alice\AppData\Local")),
+        None,
+    );
+    c.check(
+        installed_cache == Path::new(r"C:\Users\Alice\AppData\Local").join("LifeNotes").join("WebView2"),
+        "installed WebView2 cache lives under LocalAppData",
+    );
+    let portable_cache = resolve_webview_data_dir(
+        Path::new(r"D:\Portable\LifeNotes"),
+        Path::new(r"D:\Portable\LifeNotes\.lifenotes_config"),
+        true,
+        Some(Path::new(r"C:\Users\Alice\AppData\Local")),
+        None,
+    );
+    c.check(
+        portable_cache == Path::new(r"D:\Portable\LifeNotes").join("LifeNotes.exe.WebView2"),
+        "portable WebView2 cache stays beside executable",
+    );
+    let override_cache = resolve_webview_data_dir(
+        Path::new(r"C:\Program Files\LifeNotes"),
+        Path::new(r"C:\Users\Alice\AppData\Roaming\LifeNotes"),
+        false,
+        Some(Path::new(r"C:\Users\Alice\AppData\Local")),
+        Some(Path::new(r"E:\isolated\webview")),
+    );
+    c.check(override_cache == Path::new(r"E:\isolated\webview"), "WebView2 cache override is honoured");
     let b = make_backend(&root);
     let boot = c.ok(&b.dispatch("bootstrap", json!({})), "bootstrap fresh database");
     c.check(boot["stats"]["notes"].as_i64().unwrap_or(0) == 1, "welcome note seeded");

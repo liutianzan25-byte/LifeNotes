@@ -23,7 +23,7 @@ src/
   api.rs        本地 JSON 命令：bootstrap/get_note/save_note/...；ZIP 备份；rfd 对话框
   lib.rs        模块导出（供 ln-selftest 复用）
   main.rs       窗口、自定义协议 lifenotes://app/、静态资源、关闭握手、重启
-  bin/ln_selftest.rs   无界面回归测试（77 项）
+  bin/ln_selftest.rs   无界面回归测试（80 项）
 ui/
   index.html    应用壳
   css/style.css 木星设计系统（颜色、排版、工具栏、弹层、富文本、图片行、响应式）
@@ -32,7 +32,10 @@ ui/
   js/image-row.js  图片行几何、拖动、八向缩放、高度把手、右键入口
   js/exporters.js  HTML / Markdown / DOCX 生成 + 纯 JS ZIP(writer)
 assets/          木星图标：app.ico、icon.png、icon.rgba、icon-master.png
+installer/       Inno Setup 安装脚本 LifeNotes.iss 与简体中文提示
+docs/screenshots/ v2.0.1 与 v3.1.1 的 README 对比图
 tools/make_icon.py   Pillow+numpy 生成图标（可复现）
+tools/make_comparison.py  Pillow 合成旧/新版对比图（可复现）
 ui/assets/logo.svg   首页页头、空状态与引导页使用的木星矢量标志
 ```
 
@@ -45,7 +48,7 @@ cargo build --manifest-path .\jupiter\Cargo.toml --bin LifeNotes --bin ln-selfte
 
 # 后端回归测试（不会碰真实库）
 .\jupiter\target\debug\ln-selftest.exe --data-dir D:\temp\lifenotes-selftest
-# 输出：木星书房后端自检：共 77 项，失败 0 项 / SELFTEST_OK
+# 输出：木星书房后端自检：共 80 项，失败 0 项 / SELFTEST_OK
 
 # 运行（隔离的数据目录）
 .\jupiter\target\release\LifeNotes.exe --data-dir D:\temp\lifenotes-demo
@@ -53,6 +56,16 @@ cargo build --manifest-path .\jupiter\Cargo.toml --bin LifeNotes --bin ln-selfte
 
 运行目录里需要 `WebView2Loader.dll`（从 `webview2-com-sys` 的 `x64/` 复制，`build.ps1` 自动处理）。  
 本机（无 Visual Studio）使用 GNU 工具链：Rust 的 `rust-mingw` 自带 `dlltool`，它需要真实的 GNU `as`。`build.ps1` 说明了本机用 Zig 提供汇编器、用 Zig cc 编译 bundled SQLite 的方式；普通有 MSVC 或 MSYS2 的环境可以直接用标准工具链。
+
+## Windows 安装程序
+
+`installer\LifeNotes.iss` 由 Inno Setup 6.7+ 编译，`build.ps1` 默认在生成免安装目录后调用 `ISCC.exe`，输出 `dist\LifeNotes-Setup-3.1.1.exe`。脚本会自动查找 `%LOCALAPPDATA%\Programs\Inno Setup 6`、`C:\Program Files (x86)\Inno Setup 6` 等常见位置，也可以用环境变量 `ISCC` 指定；没有安装 Inno Setup 时，可加 `-SkipInstaller` 只构建免安装版。
+
+安装程序提供简体中文向导、默认安装到 `{autopf}\LifeNotes`、当前用户/所有用户选择、开始菜单与可选桌面快捷方式、标准卸载登记、WebView2 Runtime 检测。卸载程序不会删除笔记、配置或缓存。
+
+安装版运行时，WebView2 使用 `%LOCALAPPDATA%\LifeNotes\WebView2` 作为用户数据目录（由 `config::resolve_webview_data_dir` 决定），避免在只读的程序目录里创建缓存；便携版继续使用 exe 旁的 `LifeNotes.exe.WebView2`。测试时可用 `LIFENOTES_WEBVIEW_DIR` 指向临时目录，避免触碰真实缓存。
+
+需要重新生成 README 的旧/新版对比图时，在仓库根目录运行 `python jupiter\tools\make_comparison.py`（需要 Pillow 与 Windows 微软雅黑字体；输入为 `assets/` 中的 v2.0.1 原始截图，以及 `jupiter/docs/` 中由 v3.1.1 实际运行截取的界面）。
 
 ### 调试辅助（仅用于开发/验货）
 
@@ -96,9 +109,9 @@ cargo build --manifest-path .\jupiter\Cargo.toml --bin LifeNotes --bin ln-selfte
 
 ## 本次验货覆盖
 
-- `ln-selftest`：77 项后端检查（见 `src/bin/ln_selftest.rs`），包含多条编辑时间记录的创建/更新/逐条删除/导出及合并导入去重检查。
+- `ln-selftest`：80 项后端检查（见 `src/bin/ln_selftest.rs`），包含多条编辑时间记录的创建/更新/逐条删除/导出及合并导入去重检查，以及 3 项安装版/便携版 WebView2 缓存路径检查。
 - 真实旧库克隆（仅在 `_qa` 隔离副本）：旧 tabs `[16,2,8]`、active 8 迁移；图片行与文字集正确渲染；编辑时间记录在旧笔记 `11月12日` 上默认使用原日期；旧库未被修改。
 - v3.1.0 额外用 CDP 与原生 WM_CLOSE 实测：删除卡片/活动标签/文件夹、图片说明关闭 × 自动保存、新建空白文件关闭时的保存/不保存/取消、Ctrl+C 与右键复制到系统剪贴板、右键粘贴纯文本、富 HTML 粘贴洗清格式、颜色高亮环、工具条 920px 固定宽度、883×680 窄窗口无水平溢出。
 - 在 WebView2 中用 CDP 实测：文字选择、粗体/颜色/撤销重做、表格插入/右键增删/撤销、文字集新建/编辑、图片行进入/选择/移动/缩放/旋转/高度把手/说明/撤销重做/持久化、文件夹创建/搜索/全局搜索/文件夹导航、设置、快捷键、导出弹层、关闭握手保存。
 - 导出测试：对含文字集、图片行、旧表格的 3 篇笔记分别生成 HTML/Markdown/DOCX；`python-docx` 成功打开，多列表格 3×3 校验通过。
-- 发布前回归通过；安装包内含 `LifeNotes.exe` + `WebView2Loader.dll`。最终发布版在隔离 portable 目录启动并验证嵌入界面与版本 3.1.0。
+- 发布前回归通过；免安装包内含 `LifeNotes.exe` + `WebView2Loader.dll`。最终 v3.1.1 发布版在隔离 portable 目录启动并验证嵌入界面与版本 3.1.1。安装程序由 Inno Setup 6.7.3 编译成功；安装文件装载和 WebView2 检测通过隔离目录 QA 安装验证，安装后的 `LifeNotes.exe` 与发布 stage 哈希一致。当前自动化会话无权让安装器写入开始菜单与 HKCU 卸载登记，因此开始菜单/桌面快捷方式、卸载与 `ProgramFiles` 实际启动需在普通 Windows 桌面会话中双击安装程序做最终验收。真实笔记数据库未被测试写入。

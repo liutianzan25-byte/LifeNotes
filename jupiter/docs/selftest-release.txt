@@ -1,4 +1,7 @@
-﻿[PASS] bootstrap fresh database
+[PASS] installed WebView2 cache lives under LocalAppData
+[PASS] portable WebView2 cache stays beside executable
+[PASS] WebView2 cache override is honoured
+[PASS] bootstrap fresh database
 [PASS] welcome note seeded
 [PASS] default folder seeded
 [PASS] read welcome note bundle
@@ -76,5 +79,5 @@
 [PASS] delete note
 [PASS] deleted note is gone
 
-木星书房后端自检：共 77 项，失败 0 项
+木星书房后端自检：共 80 项，失败 0 项
 SELFTEST_OK
